@@ -1,7 +1,10 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 
 public struct SettingsView: View {
     @Bindable var settings = AppSettings.shared
+    @Bindable var modelManager = CoreMLModelManager.shared
 
     public init() {}
 
@@ -25,6 +28,10 @@ public struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if settings.upscaleFilter == .neuralEngine {
+                    neuralModelControls
+                }
             }
 
             Section("Navigation & File Actions") {
@@ -66,7 +73,118 @@ public struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 490, height: 590)
+        .frame(width: 520, height: 690)
+    }
+
+    @ViewBuilder
+    private var neuralModelControls: some View {
+        let preset = settings.neuralModelPreset
+        let isInstalled = modelManager.isInstalled(preset)
+
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Neural Model", selection: $settings.neuralModelPreset) {
+                ForEach(NeuralModelPreset.allCases) { p in
+                    Text(p.displayName).tag(p)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(preset.shortDescription)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if modelManager.isBusy {
+                HStack(spacing: 10) {
+                    ProgressView(value: modelManager.downloadProgress > 0 ? modelManager.downloadProgress : nil)
+                        .progressViewStyle(.linear)
+                    Button("Cancel") {
+                        modelManager.cancelDownload()
+                    }
+                    .controlSize(.small)
+                }
+                Text(modelManager.statusText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if isInstalled {
+                HStack {
+                    let labelName = preset == .custom ? modelManager.customModelName : preset.displayName
+                    Label("Installed: \(labelName)", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.green)
+                    Spacer()
+                    if preset == .custom {
+                        Button("Replace…") {
+                            pickCustomModel()
+                        }
+                        .controlSize(.small)
+                    }
+                    Button("Remove", role: .destructive) {
+                        modelManager.removeModel(for: preset)
+                    }
+                    .controlSize(.small)
+                }
+            } else {
+                HStack(spacing: 10) {
+                    if preset == .custom {
+                        Button("Import Core ML Model…") {
+                            pickCustomModel()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else {
+                        Button("Download \(preset.displayName)") {
+                            modelManager.download(preset: preset)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+                Text("Saved in ~/Library/Application Support/MinimalistViewer/Models/.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if isInstalled {
+                HStack {
+                    Text("Neural Strength")
+                        .font(.caption)
+                    Slider(value: $settings.neuralStrength, in: 0.0...1.0, step: 0.05)
+                    Text("\(Int((settings.neuralStrength * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, alignment: .trailing)
+                }
+                Text("Blends Neural Engine output with Lanczos-3 live on the GPU (40–65% keeps natural film grain and avoids an over-smoothed look).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let err = modelManager.errorText {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func pickCustomModel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true // .mlpackage and .mlmodelc are directory bundles
+        panel.allowsMultipleSelection = false
+        panel.message = "Select a Core ML super-resolution model (.mlmodel, .mlpackage, or .mlmodelc)"
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "mlmodel"),
+            UTType(filenameExtension: "mlpackage"),
+            UTType(filenameExtension: "mlmodelc")
+        ].compactMap { $0 }
+
+        if panel.runModal() == .OK, let url = panel.url {
+            modelManager.importCustomModel(from: url)
+        }
     }
 
     private func shortcutRow(_ keys: String, _ desc: String) -> some View {

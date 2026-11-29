@@ -16,6 +16,7 @@ public final class ViewerHUDState {
     public var errorMessage: String? = nil
     public var toastMessage: String? = nil
     public var toastIsWarning: Bool = false
+    public var isNeuralEnhancing: Bool = false
     public var hasImage: Bool = false
     public var isHoveringHUD: Bool = false
 }
@@ -124,9 +125,22 @@ public struct ToastOverlayView: View {
                 .padding(.vertical, 8)
                 .modifier(GlassCapsuleModifier())
                 .transition(.opacity.combined(with: .move(edge: .top)))
+            } else if state.isNeuralEnhancing {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Enhancing…")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .modifier(GlassCapsuleModifier())
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .animation(.easeOut(duration: 0.18), value: state.toastMessage)
+        .animation(.easeOut(duration: 0.18), value: state.isNeuralEnhancing)
         .padding(16)
     }
 }

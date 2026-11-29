@@ -54,6 +54,8 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
 
     private var isInstantFullScreen: Bool = false
     private var savedWindowedFrame: NSRect?
+    private var lastObservedNeuralPreset: NeuralModelPreset = AppSettings.shared.neuralModelPreset
+    private var lastObservedInstalledPresets: Set<NeuralModelPreset> = CoreMLModelManager.shared.installedPresets
 
     public var onOpenFileRequested: (() -> Void)?
     public var onOpenSettingsRequested: (() -> Void)?
@@ -78,6 +80,7 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         metal.autoresizingMask = [.width, .height]
         metal.upscaleSmallImages = settings.upscaleSmallImages
         metal.upscaleFilter = settings.upscaleFilter
+        metal.neuralStrength = Float(settings.neuralStrength)
         self.metalView = metal
 
         // Placeholder hosting views; closures wired after super.init
@@ -168,6 +171,9 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         metalView.onMouseMovedInView = { [weak self] pt in
             self?.handleMouseMoved(at: pt)
         }
+        metalView.onNeuralEnhancingChanged = { [weak self] enhancing in
+            self?.hudState.isNeuralEnhancing = enhancing
+        }
 
         window.onKeyDownEvent = { [weak self] event in
             self?.handleKeyDown(event) ?? false
@@ -187,11 +193,23 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         withObservationTracking {
             _ = settings.upscaleSmallImages
             _ = settings.upscaleFilter
+            _ = settings.neuralModelPreset
+            _ = settings.neuralStrength
+            _ = CoreMLModelManager.shared.installedPresets
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let presetChanged = self.lastObservedNeuralPreset != self.settings.neuralModelPreset
+                let installedChanged = self.lastObservedInstalledPresets != CoreMLModelManager.shared.installedPresets
+                self.lastObservedNeuralPreset = self.settings.neuralModelPreset
+                self.lastObservedInstalledPresets = CoreMLModelManager.shared.installedPresets
+
                 self.metalView.upscaleSmallImages = self.settings.upscaleSmallImages
                 self.metalView.upscaleFilter = self.settings.upscaleFilter
+                self.metalView.neuralStrength = Float(self.settings.neuralStrength)
+                if (presetChanged || installedChanged) && self.settings.upscaleFilter == .neuralEngine && CoreMLModelManager.shared.activeModelURL != nil {
+                    self.metalView.refreshNeuralUpscaleIfNeeded()
+                }
                 self.observeSettings()
             }
         }

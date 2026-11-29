@@ -6,6 +6,7 @@ public enum UpscaleFilter: Int, CaseIterable, Identifiable, Sendable {
     case bicubic = 1
     case bilinear = 2
     case metalFX = 3
+    case neuralEngine = 4
 
     public var id: Int { rawValue }
 
@@ -15,6 +16,7 @@ public enum UpscaleFilter: Int, CaseIterable, Identifiable, Sendable {
         case .bicubic: return "Catmull-Rom Bicubic"
         case .bilinear: return "Hardware Bilinear"
         case .metalFX: return "MetalFX Spatial"
+        case .neuralEngine: return "Neural Engine (Core ML)"
         }
     }
 
@@ -24,6 +26,7 @@ public enum UpscaleFilter: Int, CaseIterable, Identifiable, Sendable {
         case .bicubic: return "Bicubic"
         case .bilinear: return "Bilinear"
         case .metalFX: return "MetalFX"
+        case .neuralEngine: return "Neural"
         }
     }
 
@@ -37,6 +40,35 @@ public enum UpscaleFilter: Int, CaseIterable, Identifiable, Sendable {
             return "Fastest hardware texture filtering. Softer edges with minimal GPU work."
         case .metalFX:
             return "Apple's edge-aware GPU spatial scaler (up to 4×, transitioning to Lanczos-3 at higher zoom). Great for diagonal edges and clean 1.5×–2× upscales."
+        case .neuralEngine:
+            return "AI super-resolution running asynchronously on the Apple Neural Engine (Core ML). Renders instantly with Lanczos-3, then swaps in the enhanced image."
+        }
+    }
+}
+
+public enum NeuralModelPreset: String, CaseIterable, Identifiable, Sendable {
+    case fastX4v3 = "fast"
+    case qualityX4Plus = "quality"
+    case custom = "custom"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .fastX4v3: return "Fast (x4v3 FP16)"
+        case .qualityX4Plus: return "High Quality (x4plus)"
+        case .custom: return "Custom Model"
+        }
+    }
+
+    public var shortDescription: String {
+        switch self {
+        case .fastX4v3:
+            return "Compact SRVGGNet FP16 (~5–10× faster on Apple Neural Engine, sub-second on small images)."
+        case .qualityX4Plus:
+            return "Full 23-block RRDBNet (slower ~3–5s, maximum detail reconstruction)."
+        case .custom:
+            return "Use any imported .mlmodel, .mlpackage, or .mlmodelc super-resolution model."
         }
     }
 }
@@ -88,6 +120,14 @@ public final class AppSettings {
         didSet { defaults.set(allowImmediatePermanentDelete, forKey: Keys.allowImmediatePermanentDelete) }
     }
 
+    public var neuralModelPreset: NeuralModelPreset {
+        didSet { defaults.set(neuralModelPreset.rawValue, forKey: Keys.neuralModelPreset) }
+    }
+
+    public var neuralStrength: Double {
+        didSet { defaults.set(neuralStrength, forKey: Keys.neuralStrength) }
+    }
+
     private enum Keys {
         static let openInFullScreen = "openInFullScreen"
         static let upscaleSmallImages = "upscaleSmallImages"
@@ -99,6 +139,8 @@ public final class AppSettings {
         static let escQuitsApp = "escQuitsApp"
         static let confirmBeforeDelete = "confirmBeforeDelete"
         static let allowImmediatePermanentDelete = "allowImmediatePermanentDelete"
+        static let neuralModelPreset = "neuralModelPreset"
+        static let neuralStrength = "neuralStrength"
     }
 
     private init() {
@@ -112,7 +154,9 @@ public final class AppSettings {
             Keys.showHUDOnHover: true,
             Keys.escQuitsApp: true,
             Keys.confirmBeforeDelete: true,
-            Keys.allowImmediatePermanentDelete: false
+            Keys.allowImmediatePermanentDelete: false,
+            Keys.neuralModelPreset: NeuralModelPreset.fastX4v3.rawValue,
+            Keys.neuralStrength: 0.6
         ])
 
         self.openInFullScreen = defaults.bool(forKey: Keys.openInFullScreen)
@@ -125,5 +169,7 @@ public final class AppSettings {
         self.escQuitsApp = defaults.bool(forKey: Keys.escQuitsApp)
         self.confirmBeforeDelete = defaults.bool(forKey: Keys.confirmBeforeDelete)
         self.allowImmediatePermanentDelete = defaults.bool(forKey: Keys.allowImmediatePermanentDelete)
+        self.neuralModelPreset = NeuralModelPreset(rawValue: defaults.string(forKey: Keys.neuralModelPreset) ?? "") ?? .fastX4v3
+        self.neuralStrength = defaults.double(forKey: Keys.neuralStrength)
     }
 }

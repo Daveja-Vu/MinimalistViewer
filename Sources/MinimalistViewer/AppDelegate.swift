@@ -10,6 +10,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
 
+        // Pre-warm the Core ML Neural Engine model in the background if selected
+        if AppSettings.shared.upscaleFilter == .neuralEngine,
+           let modelURL = CoreMLModelManager.shared.activeModelURL {
+            Task(priority: .utility) {
+                await CoreMLUpscaler.shared.warmUp(modelURL: modelURL)
+            }
+        }
+
         let controller = makeViewerController()
 
         // Support opening a file passed via CLI arguments (e.g. `MinimalistViewer /path/to/photo.jpg`)

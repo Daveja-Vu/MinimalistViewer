@@ -10,6 +10,8 @@ private struct ShaderUniforms {
     var panOffset: SIMD2<Float>
     var scale: Float
     var filterMode: Int32
+    var neuralBlend: Float
+    var neuralScaleFactor: Float
     var backgroundColor: SIMD4<Float>
 }
 
@@ -18,6 +20,7 @@ public final class MetalImageView: NSView {
     public var onZoomChanged: ((Double) -> Void)?
     public var onFileDropped: ((URL) -> Void)?
     public var onMouseMovedInView: ((NSPoint) -> Void)?
+    public var onNeuralEnhancingChanged: ((Bool) -> Void)?
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -41,6 +44,12 @@ public final class MetalImageView: NSView {
     private var metalFXOutputWidth: Int = 0
     private var metalFXOutputHeight: Int = 0
     private var metalFXLastSourceTexture: ObjectIdentifier?
+
+    // Async Core ML Neural Engine super-resolution state
+    private var currentLoadedImage: LoadedImage?
+    private var neuralTexture: MTLTexture?
+    private var neuralScaleFactor: CGFloat = 1.0
+    private var neuralTask: Task<Void, Never>?
 
     public private(set) var imageSize: CGSize = .zero
     public private(set) var scale: CGFloat = 1.0 {
@@ -70,7 +79,22 @@ public final class MetalImageView: NSView {
 
     public var upscaleFilter: UpscaleFilter = .lanczos3 {
         didSet {
+            if upscaleFilter == .neuralEngine {
+                maybeStartNeuralUpscale()
+            } else {
+                neuralTask?.cancel()
+                neuralTask = nil
+                onNeuralEnhancingChanged?(false)
+            }
             renderNow()
+        }
+    }
+
+    public var neuralStrength: Float = 0.6 {
+        didSet {
+            if upscaleFilter == .neuralEngine {
+                renderNow()
+            }
         }
     }
 
@@ -194,6 +218,8 @@ public final class MetalImageView: NSView {
     public func display(image: LoadedImage) {
         stopAnimation()
         invalidateMetalFXCache()
+        invalidateNeuralCache()
+        currentLoadedImage = image
         frameTextures.removeAll(keepingCapacity: true)
         frameDurations.removeAll(keepingCapacity: true)
         currentFrameIndex = 0
@@ -244,15 +270,119 @@ public final class MetalImageView: NSView {
 
         if frameTextures.count > 1 {
             startAnimation()
+        } else if upscaleFilter == .neuralEngine {
+            maybeStartNeuralUpscale()
         }
     }
 
     public func clearImage() {
         stopAnimation()
         invalidateMetalFXCache()
+        invalidateNeuralCache()
+        currentLoadedImage = nil
         frameTextures.removeAll()
         frameDurations.removeAll()
         imageSize = .zero
+        renderNow()
+    }
+
+    private func invalidateNeuralCache() {
+        neuralTask?.cancel()
+        neuralTask = nil
+        neuralTexture = nil
+        neuralScaleFactor = 1.0
+        onNeuralEnhancingChanged?(false)
+    }
+
+    public func refreshNeuralUpscaleIfNeeded() {
+        invalidateNeuralCache()
+        maybeStartNeuralUpscale()
+        renderNow()
+    }
+
+    private func maybeStartNeuralUpscale() {
+        guard upscaleFilter == .neuralEngine,
+              neuralTexture == nil,
+              neuralTask == nil,
+              scale > 1.01,
+              let image = currentLoadedImage,
+              !image.isAnimated,
+              let firstFrame = image.frames.first,
+              image.width * image.height <= 1920 * 1080,
+              let modelURL = CoreMLModelManager.shared.activeModelURL else {
+            return
+        }
+
+        let targetImageURL = image.url
+        neuralTask = Task { [weak self] in
+            // Fast path: check LRU cache before showing any Enhancing indicator
+            if let cached = await CoreMLUpscaler.shared.cachedResult(for: targetImageURL, modelURL: modelURL) {
+                guard let self, !Task.isCancelled, self.currentLoadedImage?.url == targetImageURL else {
+                    return
+                }
+                self.uploadNeuralTexture(from: cached, originalWidth: image.width)
+                self.neuralTask = nil
+                return
+            }
+
+            self?.onNeuralEnhancingChanged?(true)
+            defer {
+                self?.onNeuralEnhancingChanged?(false)
+            }
+
+            do {
+                let upscaled = try await CoreMLUpscaler.shared.upscale(
+                    frame: firstFrame,
+                    imageURL: targetImageURL,
+                    modelURL: modelURL
+                )
+                guard let self, !Task.isCancelled, self.currentLoadedImage?.url == targetImageURL else {
+                    return
+                }
+                self.uploadNeuralTexture(from: upscaled, originalWidth: image.width)
+            } catch {
+                // Gracefully remain on Lanczos-3 fallback if cancelled or model fails
+            }
+            if let self {
+                self.neuralTask = nil
+            }
+        }
+    }
+
+    private func uploadNeuralTexture(from frame: DecodedFrame, originalWidth: Int) {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm_srgb,
+            width: frame.width,
+            height: frame.height,
+            mipmapped: true
+        )
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+
+        guard let tex = device.makeTexture(descriptor: desc),
+              let cmdBuf = commandQueue.makeCommandBuffer() else {
+            return
+        }
+
+        frame.pixels.withUnsafeBytes { rawBuf in
+            if let ptr = rawBuf.baseAddress {
+                tex.replace(
+                    region: MTLRegionMake2D(0, 0, frame.width, frame.height),
+                    mipmapLevel: 0,
+                    withBytes: ptr,
+                    bytesPerRow: frame.bytesPerRow
+                )
+            }
+        }
+
+        if tex.mipmapLevelCount > 1, let blit = cmdBuf.makeBlitCommandEncoder() {
+            blit.generateMipmaps(for: tex)
+            blit.endEncoding()
+            cmdBuf.commit()
+        }
+
+        self.neuralTexture = tex
+        self.neuralScaleFactor = CGFloat(frame.width) / CGFloat(max(1, originalWidth))
         renderNow()
     }
 
@@ -607,13 +737,29 @@ public final class MetalImageView: NSView {
         guard let cmdBuf = commandQueue.makeCommandBuffer() else { return }
 
         var drawTexture: MTLTexture?
+        var blendNeuralTexture: MTLTexture?
         var drawImageSize = imageSize
         var drawScale = scale
-        var drawFilterMode: Int32 = upscaleFilter == .metalFX ? 0 : Int32(upscaleFilter.rawValue)
+        var drawFilterMode: Int32 = (upscaleFilter == .metalFX || upscaleFilter == .neuralEngine) ? 0 : Int32(upscaleFilter.rawValue)
+        var drawNeuralBlend: Float = 0.0
+        var drawNeuralScale: Float = 1.0
 
         if currentFrameIndex < frameTextures.count {
             let sourceTex = frameTextures[currentFrameIndex]
-            if let mfx = resolveMetalFXTexture(for: sourceTex, commandBuffer: cmdBuf) {
+            if upscaleFilter == .neuralEngine && scale > 1.01 {
+                if let nTex = neuralTexture {
+                    drawTexture = sourceTex
+                    blendNeuralTexture = nTex
+                    drawImageSize = imageSize
+                    drawScale = scale
+                    drawFilterMode = 0
+                    drawNeuralBlend = min(max(neuralStrength, 0.0), 1.0)
+                    drawNeuralScale = Float(neuralScaleFactor)
+                } else {
+                    maybeStartNeuralUpscale()
+                    drawTexture = sourceTex
+                }
+            } else if let mfx = resolveMetalFXTexture(for: sourceTex, commandBuffer: cmdBuf) {
                 drawTexture = mfx.texture
                 drawImageSize = CGSize(width: mfx.texture.width, height: mfx.texture.height)
                 drawScale = mfx.effectiveScale
@@ -640,11 +786,14 @@ public final class MetalImageView: NSView {
                 panOffset: SIMD2<Float>(Float(panOffset.x), Float(panOffset.y)),
                 scale: Float(drawScale),
                 filterMode: drawFilterMode,
+                neuralBlend: drawNeuralBlend,
+                neuralScaleFactor: drawNeuralScale,
                 backgroundColor: SIMD4<Float>(0.015, 0.015, 0.018, 1.0)
             )
 
             encoder.setRenderPipelineState(pipelineState)
             encoder.setFragmentTexture(tex, index: 0)
+            encoder.setFragmentTexture(blendNeuralTexture ?? tex, index: 1)
             encoder.setFragmentSamplerState(linearMipSampler, index: 0)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -667,6 +816,8 @@ public final class MetalImageView: NSView {
         float2 panOffset;
         float scale;
         int filterMode; // 0 = Lanczos-3, 1 = Catmull-Rom Bicubic, 2 = Bilinear
+        float neuralBlend;
+        float neuralScaleFactor;
         float4 backgroundColor;
     };
 
@@ -709,9 +860,38 @@ public final class MetalImageView: NSView {
         return tex.read(uint2(c));
     }
 
+    inline float4 sampleLanczos3(texture2d<float> tex, float2 imgPx, int2 maxCoord) {
+        float2 p = imgPx - 0.5;
+        int2 base = int2(floor(p));
+        float2 f = p - float2(base);
+
+        float wx[6];
+        float wy[6];
+        for (int i = 0; i < 6; ++i) {
+            wx[i] = lanczos3Weight(float(i - 2) - f.x);
+            wy[i] = lanczos3Weight(float(i - 2) - f.y);
+        }
+
+        float4 accum = float4(0.0);
+        float wSum = 0.0;
+        for (int j = 0; j < 6; ++j) {
+            float4 rowAccum = float4(0.0);
+            float rowW = 0.0;
+            for (int i = 0; i < 6; ++i) {
+                float w = wx[i];
+                rowAccum += sampleClamped(tex, base + int2(i - 2, j - 2), maxCoord) * w;
+                rowW += w;
+            }
+            accum += rowAccum * wy[j];
+            wSum += rowW * wy[j];
+        }
+        return clamp(accum / max(wSum, 1e-5), 0.0, 1.0);
+    }
+
     fragment float4 imageFragment(
         VertexOut in [[stage_in]],
         texture2d<float> imgTex [[texture(0)]],
+        texture2d<float> neuralTex [[texture(1)]],
         sampler mipSampler [[sampler(0)]],
         constant Uniforms& u [[buffer(0)]]
     ) {
@@ -723,74 +903,74 @@ public final class MetalImageView: NSView {
         }
 
         int2 maxCoord = int2(u.imageSize) - int2(1);
-        float4 sampled;
+        float4 sampled = float4(0.0);
 
-        if (abs(u.scale - 1.0) < 0.001) {
-            // Exact 1:1 physical pixel mapping
-            sampled = sampleClamped(imgTex, int2(floor(imgPx)), maxCoord);
-        } else if (u.scale < 1.0) {
-            // Hardware mipmapped trilinear downscale with slight crispness bias
-            float2 uv = imgPx / u.imageSize;
-            float lod = max(0.0, log2(1.0 / u.scale) - 0.25);
-            sampled = imgTex.sample(mipSampler, uv, level(lod));
-        } else if (u.filterMode == 0) {
-            // Lanczos-3 6x6 separable upscale in linear light
-            float2 p = imgPx - 0.5;
-            int2 base = int2(floor(p));
-            float2 f = p - float2(base);
+        if (u.neuralBlend < 0.999) {
+            if (abs(u.scale - 1.0) < 0.001) {
+                // Exact 1:1 physical pixel mapping
+                sampled = sampleClamped(imgTex, int2(floor(imgPx)), maxCoord);
+            } else if (u.scale < 1.0) {
+                // Hardware mipmapped trilinear downscale with slight crispness bias
+                float2 uv = imgPx / u.imageSize;
+                float lod = max(0.0, log2(1.0 / u.scale) - 0.25);
+                sampled = imgTex.sample(mipSampler, uv, level(lod));
+            } else if (u.filterMode == 0) {
+                // Lanczos-3 6x6 separable upscale in linear light
+                sampled = sampleLanczos3(imgTex, imgPx, maxCoord);
+            } else if (u.filterMode == 1) {
+                // Catmull-Rom Bicubic 4x4 separable upscale in linear light
+                float2 p = imgPx - 0.5;
+                int2 base = int2(floor(p));
+                float2 f = p - float2(base);
 
-            float wx[6];
-            float wy[6];
-            for (int i = 0; i < 6; ++i) {
-                wx[i] = lanczos3Weight(float(i - 2) - f.x);
-                wy[i] = lanczos3Weight(float(i - 2) - f.y);
-            }
-
-            float4 accum = float4(0.0);
-            float wSum = 0.0;
-            for (int j = 0; j < 6; ++j) {
-                float4 rowAccum = float4(0.0);
-                float rowW = 0.0;
-                for (int i = 0; i < 6; ++i) {
-                    float w = wx[i];
-                    rowAccum += sampleClamped(imgTex, base + int2(i - 2, j - 2), maxCoord) * w;
-                    rowW += w;
-                }
-                accum += rowAccum * wy[j];
-                wSum += rowW * wy[j];
-            }
-            sampled = clamp(accum / max(wSum, 1e-5), 0.0, 1.0);
-        } else if (u.filterMode == 1) {
-            // Catmull-Rom Bicubic 4x4 separable upscale in linear light
-            float2 p = imgPx - 0.5;
-            int2 base = int2(floor(p));
-            float2 f = p - float2(base);
-
-            float wx[4];
-            float wy[4];
-            for (int i = 0; i < 4; ++i) {
-                wx[i] = catmullRomWeight(float(i - 1) - f.x);
-                wy[i] = catmullRomWeight(float(i - 1) - f.y);
-            }
-
-            float4 accum = float4(0.0);
-            float wSum = 0.0;
-            for (int j = 0; j < 4; ++j) {
-                float4 rowAccum = float4(0.0);
-                float rowW = 0.0;
+                float wx[4];
+                float wy[4];
                 for (int i = 0; i < 4; ++i) {
-                    float w = wx[i];
-                    rowAccum += sampleClamped(imgTex, base + int2(i - 1, j - 1), maxCoord) * w;
-                    rowW += w;
+                    wx[i] = catmullRomWeight(float(i - 1) - f.x);
+                    wy[i] = catmullRomWeight(float(i - 1) - f.y);
                 }
-                accum += rowAccum * wy[j];
-                wSum += rowW * wy[j];
+
+                float4 accum = float4(0.0);
+                float wSum = 0.0;
+                for (int j = 0; j < 4; ++j) {
+                    float4 rowAccum = float4(0.0);
+                    float rowW = 0.0;
+                    for (int i = 0; i < 4; ++i) {
+                        float w = wx[i];
+                        rowAccum += sampleClamped(imgTex, base + int2(i - 1, j - 1), maxCoord) * w;
+                        rowW += w;
+                    }
+                    accum += rowAccum * wy[j];
+                    wSum += rowW * wy[j];
+                }
+                sampled = clamp(accum / max(wSum, 1e-5), 0.0, 1.0);
+            } else {
+                // Hardware bilinear upscale
+                float2 uv = imgPx / u.imageSize;
+                sampled = imgTex.sample(mipSampler, uv, level(0.0));
             }
-            sampled = clamp(accum / max(wSum, 1e-5), 0.0, 1.0);
-        } else {
-            // Hardware bilinear upscale
+        }
+
+        if (u.neuralBlend > 0.001) {
+            float neuralEffScale = u.scale / max(u.neuralScaleFactor, 1.0);
             float2 uv = imgPx / u.imageSize;
-            sampled = imgTex.sample(mipSampler, uv, level(0.0));
+            int2 neuralMaxCoord = int2(neuralTex.get_width(), neuralTex.get_height()) - int2(1);
+            float4 neuralSample;
+
+            if (abs(neuralEffScale - 1.0) < 0.001) {
+                neuralSample = sampleClamped(neuralTex, int2(floor(imgPx * u.neuralScaleFactor)), neuralMaxCoord);
+            } else if (neuralEffScale < 1.0) {
+                float lod = max(0.0, log2(1.0 / neuralEffScale) - 0.25);
+                neuralSample = neuralTex.sample(mipSampler, uv, level(lod));
+            } else {
+                neuralSample = sampleLanczos3(neuralTex, imgPx * u.neuralScaleFactor, neuralMaxCoord);
+            }
+
+            if (u.neuralBlend >= 0.999) {
+                sampled = neuralSample;
+            } else {
+                sampled = mix(sampled, neuralSample, u.neuralBlend);
+            }
         }
 
         // Composite premultiplied RGBA over dark backdrop

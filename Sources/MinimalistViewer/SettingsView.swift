@@ -84,7 +84,7 @@ public struct SettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             Picker("Neural Model", selection: $settings.neuralModelPreset) {
                 ForEach(NeuralModelPreset.allCases) { p in
-                    Text(p.displayName).tag(p)
+                    Text(p.shortName).tag(p)
                 }
             }
             .pickerStyle(.segmented)
@@ -108,10 +108,16 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
             } else if isInstalled {
                 HStack {
-                    let labelName = preset == .custom ? modelManager.customModelName : preset.displayName
-                    Label("Installed: \(labelName)", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.green)
+                    if preset == .natural2x {
+                        Label("Built-in: 2xNomosUni SPAN (Ready offline)", systemImage: "checkmark.seal.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.green)
+                    } else {
+                        let labelName = preset == .custom ? modelManager.customModelName : preset.displayName
+                        Label("Installed: \(labelName)", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.green)
+                    }
                     Spacer()
                     if preset == .custom {
                         Button("Replace…") {
@@ -119,10 +125,12 @@ public struct SettingsView: View {
                         }
                         .controlSize(.small)
                     }
-                    Button("Remove", role: .destructive) {
-                        modelManager.removeModel(for: preset)
+                    if preset != .natural2x {
+                        Button("Remove", role: .destructive) {
+                            modelManager.removeModel(for: preset)
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
             } else {
                 HStack(spacing: 10) {

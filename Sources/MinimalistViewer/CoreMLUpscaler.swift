@@ -78,20 +78,45 @@ public final class CoreMLModelManager {
         modelsDirectory.appendingPathComponent("\(preset.rawValue).mlmodelc", isDirectory: true)
     }
 
+    public var bundledNatural2xURL: URL? {
+        if let bundleRes = Bundle.main.resourceURL?
+            .appendingPathComponent("Models", isDirectory: true)
+            .appendingPathComponent("2xNomosUni_span_multijpg.mlpackage", isDirectory: true),
+           FileManager.default.fileExists(atPath: bundleRes.path) {
+            return bundleRes
+        }
+        let devRes = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Resources/Models/2xNomosUni_span_multijpg.mlpackage", isDirectory: true)
+        if FileManager.default.fileExists(atPath: devRes.path) {
+            return devRes
+        }
+        return nil
+    }
+
     public func isInstalled(_ preset: NeuralModelPreset) -> Bool {
-        installedPresets.contains(preset)
+        if preset == .natural2x {
+            return FileManager.default.fileExists(atPath: modelPath(for: .natural2x).path) || bundledNatural2xURL != nil
+        }
+        return installedPresets.contains(preset)
     }
 
     public var activeModelURL: URL? {
         let preset = AppSettings.shared.neuralModelPreset
-        let url = modelPath(for: preset)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        let compiled = modelPath(for: preset)
+        if FileManager.default.fileExists(atPath: compiled.path) {
+            return compiled
+        }
+        if preset == .natural2x {
+            return bundledNatural2xURL
+        }
+        return nil
     }
 
     public func refreshInstallationStatus() {
         var found: Set<NeuralModelPreset> = []
         for preset in NeuralModelPreset.allCases {
-            if FileManager.default.fileExists(atPath: modelPath(for: preset).path) {
+            if FileManager.default.fileExists(atPath: modelPath(for: preset).path) ||
+                (preset == .natural2x && bundledNatural2xURL != nil) {
                 found.insert(preset)
             }
         }
@@ -111,6 +136,8 @@ public final class CoreMLModelManager {
             guard let self else { return }
             do {
                 switch preset {
+                case .natural2x:
+                    break
                 case .fastX4v3:
                     try await self.downloadFastX4v3FromHuggingFace()
                 case .qualityX4Plus:
@@ -501,9 +528,33 @@ public actor CoreMLUpscaler {
             return existing
         }
 
+        // If given an uncompiled bundled .mlpackage, compile once into Application Support cache
+        let loadURL: URL
+        if modelURL.pathExtension.lowercased() != "mlmodelc" {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            let cacheDir = appSupport
+                .appendingPathComponent("MinimalistViewer", isDirectory: true)
+                .appendingPathComponent("Models", isDirectory: true)
+            let cachedCompiled = cacheDir.appendingPathComponent("natural2x.mlmodelc", isDirectory: true)
+            if FileManager.default.fileExists(atPath: cachedCompiled.path) {
+                loadURL = cachedCompiled
+            } else {
+                try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                let compiledTemp = try MLModel.compileModel(at: modelURL)
+                defer { try? FileManager.default.removeItem(at: compiledTemp) }
+                if FileManager.default.fileExists(atPath: cachedCompiled.path) {
+                    try FileManager.default.removeItem(at: cachedCompiled)
+                }
+                try FileManager.default.copyItem(at: compiledTemp, to: cachedCompiled)
+                loadURL = cachedCompiled
+            }
+        } else {
+            loadURL = modelURL
+        }
+
         let config = MLModelConfiguration()
         config.computeUnits = .all // Prioritizes Apple Neural Engine + GPU
-        let model = try MLModel(contentsOf: modelURL, configuration: config)
+        let model = try MLModel(contentsOf: loadURL, configuration: config)
 
         let inputs = model.modelDescription.inputDescriptionsByName
         let outputs = model.modelDescription.outputDescriptionsByName

@@ -47,26 +47,39 @@ public enum UpscaleFilter: Int, CaseIterable, Identifiable, Sendable {
 }
 
 public enum NeuralModelPreset: String, CaseIterable, Identifiable, Sendable {
+    case natural2x = "natural2x"
     case fastX4v3 = "fast"
     case qualityX4Plus = "quality"
     case custom = "custom"
 
     public var id: String { rawValue }
 
+    public var shortName: String {
+        switch self {
+        case .natural2x: return "Natural 2×"
+        case .fastX4v3: return "Fast 4×"
+        case .qualityX4Plus: return "Quality 4×"
+        case .custom: return "Custom"
+        }
+    }
+
     public var displayName: String {
         switch self {
-        case .fastX4v3: return "Fast (x4v3 FP16)"
-        case .qualityX4Plus: return "High Quality (x4plus)"
+        case .natural2x: return "Natural 2× (Built-in)"
+        case .fastX4v3: return "Fast 4× (x4v3 FP16)"
+        case .qualityX4Plus: return "Quality 4× (x4plus)"
         case .custom: return "Custom Model"
         }
     }
 
     public var shortDescription: String {
         switch self {
+        case .natural2x:
+            return "Built-in 2xNomosUni SPAN (FP16, CC-BY-4.0). Fast, natural 2× photo upscaling that preserves realistic grain and bokeh."
         case .fastX4v3:
-            return "Compact SRVGGNet FP16 (~5–10× faster on Apple Neural Engine, sub-second on small images)."
+            return "Compact Real-ESRGAN x4v3 FP16 (~5–10× faster than x4plus; great for tiny images needing 4× enlargement)."
         case .qualityX4Plus:
-            return "Full 23-block RRDBNet (slower ~3–5s, maximum detail reconstruction)."
+            return "Full 23-block Real-ESRGAN x4plus RRDBNet (slower ~3–5s, maximum 4× detail reconstruction)."
         case .custom:
             return "Use any imported .mlmodel, .mlpackage, or .mlmodelc super-resolution model."
         }
@@ -155,8 +168,8 @@ public final class AppSettings {
             Keys.escQuitsApp: true,
             Keys.confirmBeforeDelete: true,
             Keys.allowImmediatePermanentDelete: false,
-            Keys.neuralModelPreset: NeuralModelPreset.fastX4v3.rawValue,
-            Keys.neuralStrength: 0.6
+            Keys.neuralModelPreset: NeuralModelPreset.natural2x.rawValue,
+            Keys.neuralStrength: 0.75
         ])
 
         self.openInFullScreen = defaults.bool(forKey: Keys.openInFullScreen)
@@ -169,7 +182,7 @@ public final class AppSettings {
         self.escQuitsApp = defaults.bool(forKey: Keys.escQuitsApp)
         self.confirmBeforeDelete = defaults.bool(forKey: Keys.confirmBeforeDelete)
         self.allowImmediatePermanentDelete = defaults.bool(forKey: Keys.allowImmediatePermanentDelete)
-        self.neuralModelPreset = NeuralModelPreset(rawValue: defaults.string(forKey: Keys.neuralModelPreset) ?? "") ?? .fastX4v3
+        self.neuralModelPreset = NeuralModelPreset(rawValue: defaults.string(forKey: Keys.neuralModelPreset) ?? "") ?? .natural2x
         self.neuralStrength = defaults.double(forKey: Keys.neuralStrength)
     }
 }

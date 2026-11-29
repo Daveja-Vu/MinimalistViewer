@@ -31,6 +31,9 @@ cp "${ROOT_DIR}/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 if [[ -f "${ROOT_DIR}/Resources/AppIcon.icns" ]]; then
     cp "${ROOT_DIR}/Resources/AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 fi
+if [[ -d "${ROOT_DIR}/Resources/Models" ]]; then
+    cp -R "${ROOT_DIR}/Resources/Models" "${APP_BUNDLE}/Contents/Resources/Models"
+fi
 printf 'APPL????' > "${APP_BUNDLE}/Contents/PkgInfo"
 
 # Ad-hoc sign so macOS Gatekeeper/LaunchServices handles it cleanly locally

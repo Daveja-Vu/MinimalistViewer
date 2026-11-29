@@ -17,10 +17,14 @@ public struct SettingsView: View {
                 Toggle("Upscale small images to fill screen", isOn: $settings.upscaleSmallImages)
                 Picker("Metal Upscaling Filter", selection: $settings.upscaleFilter) {
                     ForEach(UpscaleFilter.allCases) { filter in
-                        Text(filter.displayName).tag(filter)
+                        Text(filter.shortName).tag(filter)
                     }
                 }
                 .pickerStyle(.segmented)
+                Text(settings.upscaleFilter.filterDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("Navigation & File Actions") {

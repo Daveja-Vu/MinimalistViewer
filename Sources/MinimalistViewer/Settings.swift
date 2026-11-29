@@ -5,6 +5,7 @@ public enum UpscaleFilter: Int, CaseIterable, Identifiable, Sendable {
     case lanczos3 = 0
     case bicubic = 1
     case bilinear = 2
+    case metalFX = 3
 
     public var id: Int { rawValue }
 
@@ -13,14 +14,29 @@ public enum UpscaleFilter: Int, CaseIterable, Identifiable, Sendable {
         case .lanczos3: return "Lanczos-3 (Sharpest)"
         case .bicubic: return "Catmull-Rom Bicubic"
         case .bilinear: return "Hardware Bilinear"
+        case .metalFX: return "MetalFX Spatial"
         }
     }
 
     public var shortName: String {
         switch self {
-        case .lanczos3: return "Lanczos"
+        case .lanczos3: return "Lanczos-3"
         case .bicubic: return "Bicubic"
         case .bilinear: return "Bilinear"
+        case .metalFX: return "MetalFX"
+        }
+    }
+
+    public var filterDescription: String {
+        switch self {
+        case .lanczos3:
+            return "Sharp 6×6 windowed-sinc shader in linear light. Best overall crispness for photos, with slight edge ringing on high-contrast lines."
+        case .bicubic:
+            return "Smooth 4×4 Catmull-Rom shader in linear light. Clean, natural upscaling with zero ringing."
+        case .bilinear:
+            return "Fastest hardware texture filtering. Softer edges with minimal GPU work."
+        case .metalFX:
+            return "Apple's edge-aware GPU spatial scaler (up to 4×, transitioning to Lanczos-3 at higher zoom). Great for diagonal edges and clean 1.5×–2× upscales."
         }
     }
 }

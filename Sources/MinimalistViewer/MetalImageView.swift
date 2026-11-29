@@ -1,5 +1,6 @@
 import AppKit
 import Metal
+import MetalFX
 import QuartzCore
 import simd
 
@@ -30,6 +31,16 @@ public final class MetalImageView: NSView {
     private var frameElapsed: TimeInterval = 0
     private var lastDisplayLinkTimestamp: CFTimeInterval = 0
     private var displayLink: CADisplayLink?
+
+    // Cached MetalFX Spatial Scaler state
+    private var metalFXScaler: MTLFXSpatialScaler?
+    private var metalFXOutputTexture: MTLTexture?
+    private var metalFXOutputSRGBView: MTLTexture?
+    private var metalFXInputWidth: Int = 0
+    private var metalFXInputHeight: Int = 0
+    private var metalFXOutputWidth: Int = 0
+    private var metalFXOutputHeight: Int = 0
+    private var metalFXLastSourceTexture: ObjectIdentifier?
 
     public private(set) var imageSize: CGSize = .zero
     public private(set) var scale: CGFloat = 1.0 {
@@ -182,6 +193,7 @@ public final class MetalImageView: NSView {
 
     public func display(image: LoadedImage) {
         stopAnimation()
+        invalidateMetalFXCache()
         frameTextures.removeAll(keepingCapacity: true)
         frameDurations.removeAll(keepingCapacity: true)
         currentFrameIndex = 0
@@ -200,7 +212,7 @@ public final class MetalImageView: NSView {
                 height: frame.height,
                 mipmapped: true
             )
-            desc.usage = [.shaderRead]
+            desc.usage = [.shaderRead, .pixelFormatView]
             desc.storageMode = .shared
 
             guard let tex = device.makeTexture(descriptor: desc) else { continue }
@@ -237,10 +249,115 @@ public final class MetalImageView: NSView {
 
     public func clearImage() {
         stopAnimation()
+        invalidateMetalFXCache()
         frameTextures.removeAll()
         frameDurations.removeAll()
         imageSize = .zero
         renderNow()
+    }
+
+    private func invalidateMetalFXCache() {
+        metalFXScaler = nil
+        metalFXOutputTexture = nil
+        metalFXOutputSRGBView = nil
+        metalFXInputWidth = 0
+        metalFXInputHeight = 0
+        metalFXOutputWidth = 0
+        metalFXOutputHeight = 0
+        metalFXLastSourceTexture = nil
+    }
+
+    /// Runs or reuses the GPU MetalFX Spatial Scaler when upscaling is active.
+    private func resolveMetalFXTexture(
+        for sourceTexture: MTLTexture,
+        commandBuffer: MTLCommandBuffer
+    ) -> (texture: MTLTexture, effectiveScale: CGFloat)? {
+        guard upscaleFilter == .metalFX,
+              scale > 1.001,
+              MTLFXSpatialScalerDescriptor.supportsDevice(device) else {
+            return nil
+        }
+
+        let inW = sourceTexture.width
+        let inH = sourceTexture.height
+        guard inW > 0, inH > 0 else { return nil }
+
+        let maxDim = min(8192, max(4096, Int(max(metalLayer.drawableSize.width, metalLayer.drawableSize.height))))
+        let maxScaleByDim = min(CGFloat(maxDim) / CGFloat(inW), CGFloat(maxDim) / CGFloat(inH))
+        let mfxScale = min(scale, 4.0, maxScaleByDim)
+
+        let outW = Int((CGFloat(inW) * mfxScale).rounded())
+        let outH = Int((CGFloat(inH) * mfxScale).rounded())
+        guard outW > inW, outH > inH else { return nil }
+
+        if metalFXScaler == nil ||
+            metalFXInputWidth != inW ||
+            metalFXInputHeight != inH ||
+            metalFXOutputWidth != outW ||
+            metalFXOutputHeight != outH {
+            let desc = MTLFXSpatialScalerDescriptor()
+            desc.inputWidth = inW
+            desc.inputHeight = inH
+            desc.outputWidth = outW
+            desc.outputHeight = outH
+            desc.colorTextureFormat = .rgba8Unorm
+            desc.outputTextureFormat = .rgba8Unorm
+            desc.colorProcessingMode = .perceptual
+
+            guard let scaler = desc.makeSpatialScaler(device: device) else {
+                return nil
+            }
+
+            let outDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm,
+                width: outW,
+                height: outH,
+                mipmapped: false
+            )
+            outDesc.usage = [.shaderRead, .shaderWrite, .renderTarget, .pixelFormatView]
+            outDesc.storageMode = .private
+
+            guard let outTex = device.makeTexture(descriptor: outDesc),
+                  let srgbView = outTex.makeTextureView(pixelFormat: .rgba8Unorm_srgb) else {
+                return nil
+            }
+
+            metalFXScaler = scaler
+            metalFXOutputTexture = outTex
+            metalFXOutputSRGBView = srgbView
+            metalFXInputWidth = inW
+            metalFXInputHeight = inH
+            metalFXOutputWidth = outW
+            metalFXOutputHeight = outH
+            metalFXLastSourceTexture = nil
+        }
+
+        guard let scaler = metalFXScaler,
+              let outTex = metalFXOutputTexture,
+              let srgbView = metalFXOutputSRGBView else {
+            return nil
+        }
+
+        let sourceID = ObjectIdentifier(sourceTexture)
+        if metalFXLastSourceTexture != sourceID {
+            guard let inputView = sourceTexture.makeTextureView(
+                pixelFormat: .rgba8Unorm,
+                textureType: .type2D,
+                levels: 0..<1,
+                slices: 0..<1
+            ) else {
+                return nil
+            }
+            scaler.colorTexture = inputView
+            scaler.outputTexture = outTex
+            scaler.inputContentWidth = inW
+            scaler.inputContentHeight = inH
+            scaler.encode(commandBuffer: commandBuffer)
+            metalFXLastSourceTexture = sourceID
+        }
+
+        let effectiveScale = scale * (CGFloat(inW) / CGFloat(outW))
+        return (srgbView, effectiveScale)
     }
 
     private func startAnimation() {
@@ -487,6 +604,24 @@ public final class MetalImageView: NSView {
     public func renderNow() {
         guard bounds.width > 0, bounds.height > 0 else { return }
         guard let drawable = metalLayer.nextDrawable() else { return }
+        guard let cmdBuf = commandQueue.makeCommandBuffer() else { return }
+
+        var drawTexture: MTLTexture?
+        var drawImageSize = imageSize
+        var drawScale = scale
+        var drawFilterMode: Int32 = upscaleFilter == .metalFX ? 0 : Int32(upscaleFilter.rawValue)
+
+        if currentFrameIndex < frameTextures.count {
+            let sourceTex = frameTextures[currentFrameIndex]
+            if let mfx = resolveMetalFXTexture(for: sourceTex, commandBuffer: cmdBuf) {
+                drawTexture = mfx.texture
+                drawImageSize = CGSize(width: mfx.texture.width, height: mfx.texture.height)
+                drawScale = mfx.effectiveScale
+                drawFilterMode = 0 // Lanczos-3 if zoomed further past MetalFX's 4x cap
+            } else {
+                drawTexture = sourceTex
+            }
+        }
 
         let passDesc = MTLRenderPassDescriptor()
         passDesc.colorAttachments[0].texture = drawable.texture
@@ -494,19 +629,17 @@ public final class MetalImageView: NSView {
         passDesc.colorAttachments[0].storeAction = .store
         passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0.015, green: 0.015, blue: 0.018, alpha: 1.0)
 
-        guard let cmdBuf = commandQueue.makeCommandBuffer(),
-              let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else {
+        guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else {
             return
         }
 
-        if currentFrameIndex < frameTextures.count {
-            let tex = frameTextures[currentFrameIndex]
+        if let tex = drawTexture {
             var uniforms = ShaderUniforms(
                 viewportSize: SIMD2<Float>(Float(metalLayer.drawableSize.width), Float(metalLayer.drawableSize.height)),
-                imageSize: SIMD2<Float>(Float(imageSize.width), Float(imageSize.height)),
+                imageSize: SIMD2<Float>(Float(drawImageSize.width), Float(drawImageSize.height)),
                 panOffset: SIMD2<Float>(Float(panOffset.x), Float(panOffset.y)),
-                scale: Float(scale),
-                filterMode: Int32(upscaleFilter.rawValue),
+                scale: Float(drawScale),
+                filterMode: drawFilterMode,
                 backgroundColor: SIMD4<Float>(0.015, 0.015, 0.018, 1.0)
             )
 

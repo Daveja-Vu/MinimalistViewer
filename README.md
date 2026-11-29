@@ -1,6 +1,11 @@
 # Minimalist Viewer
 
-A fast, minimalist (mostly), hardware-accelerated image viewer for macOS built with **Swift, AppKit, Metal, MetalFX, and Core ML**. 
+A fast, minimalist (mostly), hardware-accelerated image viewer for macOS built with **Swift, AppKit, Metal, MetalFX, and Core ML**.
+
+## System Requirements
+
+- **Mac with Apple Silicon** (M1, M2, M3, M4 or later — **Intel Macs are not supported**).
+- **macOS 14 (Sonoma) or later** *(native Liquid Glass HUD styling is automatically used on macOS 26+)*.
 
 ## Features
 
@@ -86,13 +91,19 @@ This outputs an ANE-optimized FP16 `.mlpackage` in `build/models/` that you can 
 
 ## Building & Installing
 
-Requires **macOS 14+** (Apple Silicon recommended) and Xcode or Xcode Command Line Tools (`swift`).
+Requires **macOS 14+** on **Apple Silicon** and Xcode or Xcode Command Line Tools (`swift`).
 
 ```bash
 ./scripts/build_app.sh release
 ```
 
-This builds `build/MinimalistViewer.app`. To install:
+This builds `build/MinimalistViewer.app`. To package a distributable `.dmg` installer:
+
+```bash
+./scripts/package_dmg.sh
+```
+
+To install locally:
 
 ```bash
 rm -rf /Applications/MinimalistViewer.app

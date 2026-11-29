@@ -1,6 +1,6 @@
 # Minimalist Viewer
 
-A fast, minimalist, hardware-accelerated image viewer for macOS built with **Swift, AppKit, Metal, MetalFX, and Core ML**.
+A fast, minimalist (mostly), hardware-accelerated image viewer for macOS built with **Swift, AppKit, Metal, MetalFX, and Core ML**. 
 
 ## Features
 

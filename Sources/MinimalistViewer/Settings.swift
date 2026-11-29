@@ -1,0 +1,113 @@
+import Foundation
+import Observation
+
+public enum UpscaleFilter: Int, CaseIterable, Identifiable, Sendable {
+    case lanczos3 = 0
+    case bicubic = 1
+    case bilinear = 2
+
+    public var id: Int { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .lanczos3: return "Lanczos-3 (Sharpest)"
+        case .bicubic: return "Catmull-Rom Bicubic"
+        case .bilinear: return "Hardware Bilinear"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .lanczos3: return "Lanczos"
+        case .bicubic: return "Bicubic"
+        case .bilinear: return "Bilinear"
+        }
+    }
+}
+
+@MainActor
+@Observable
+public final class AppSettings {
+    public static let shared = AppSettings()
+
+    private let defaults = UserDefaults.standard
+
+    public var openInFullScreen: Bool {
+        didSet { defaults.set(openInFullScreen, forKey: Keys.openInFullScreen) }
+    }
+
+    public var upscaleSmallImages: Bool {
+        didSet { defaults.set(upscaleSmallImages, forKey: Keys.upscaleSmallImages) }
+    }
+
+    public var upscaleFilter: UpscaleFilter {
+        didSet { defaults.set(upscaleFilter.rawValue, forKey: Keys.upscaleFilter) }
+    }
+
+    public var scrollZoomSensitivity: Double {
+        didSet { defaults.set(scrollZoomSensitivity, forKey: Keys.scrollZoomSensitivity) }
+    }
+
+    public var invertScrollZoom: Bool {
+        didSet { defaults.set(invertScrollZoom, forKey: Keys.invertScrollZoom) }
+    }
+
+    public var loopFolderNavigation: Bool {
+        didSet { defaults.set(loopFolderNavigation, forKey: Keys.loopFolderNavigation) }
+    }
+
+    public var showHUDOnHover: Bool {
+        didSet { defaults.set(showHUDOnHover, forKey: Keys.showHUDOnHover) }
+    }
+
+    public var escQuitsApp: Bool {
+        didSet { defaults.set(escQuitsApp, forKey: Keys.escQuitsApp) }
+    }
+
+    public var confirmBeforeDelete: Bool {
+        didSet { defaults.set(confirmBeforeDelete, forKey: Keys.confirmBeforeDelete) }
+    }
+
+    public var allowImmediatePermanentDelete: Bool {
+        didSet { defaults.set(allowImmediatePermanentDelete, forKey: Keys.allowImmediatePermanentDelete) }
+    }
+
+    private enum Keys {
+        static let openInFullScreen = "openInFullScreen"
+        static let upscaleSmallImages = "upscaleSmallImages"
+        static let upscaleFilter = "upscaleFilter"
+        static let scrollZoomSensitivity = "scrollZoomSensitivity"
+        static let invertScrollZoom = "invertScrollZoom"
+        static let loopFolderNavigation = "loopFolderNavigation"
+        static let showHUDOnHover = "showHUDOnHover"
+        static let escQuitsApp = "escQuitsApp"
+        static let confirmBeforeDelete = "confirmBeforeDelete"
+        static let allowImmediatePermanentDelete = "allowImmediatePermanentDelete"
+    }
+
+    private init() {
+        defaults.register(defaults: [
+            Keys.openInFullScreen: true,
+            Keys.upscaleSmallImages: true,
+            Keys.upscaleFilter: UpscaleFilter.lanczos3.rawValue,
+            Keys.scrollZoomSensitivity: 1.0,
+            Keys.invertScrollZoom: false,
+            Keys.loopFolderNavigation: true,
+            Keys.showHUDOnHover: true,
+            Keys.escQuitsApp: true,
+            Keys.confirmBeforeDelete: true,
+            Keys.allowImmediatePermanentDelete: false
+        ])
+
+        self.openInFullScreen = defaults.bool(forKey: Keys.openInFullScreen)
+        self.upscaleSmallImages = defaults.bool(forKey: Keys.upscaleSmallImages)
+        self.upscaleFilter = UpscaleFilter(rawValue: defaults.integer(forKey: Keys.upscaleFilter)) ?? .lanczos3
+        self.scrollZoomSensitivity = defaults.double(forKey: Keys.scrollZoomSensitivity)
+        self.invertScrollZoom = defaults.bool(forKey: Keys.invertScrollZoom)
+        self.loopFolderNavigation = defaults.bool(forKey: Keys.loopFolderNavigation)
+        self.showHUDOnHover = defaults.bool(forKey: Keys.showHUDOnHover)
+        self.escQuitsApp = defaults.bool(forKey: Keys.escQuitsApp)
+        self.confirmBeforeDelete = defaults.bool(forKey: Keys.confirmBeforeDelete)
+        self.allowImmediatePermanentDelete = defaults.bool(forKey: Keys.allowImmediatePermanentDelete)
+    }
+}

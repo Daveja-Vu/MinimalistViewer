@@ -1,0 +1,668 @@
+import AppKit
+import Metal
+import QuartzCore
+import simd
+
+private struct ShaderUniforms {
+    var viewportSize: SIMD2<Float>
+    var imageSize: SIMD2<Float>
+    var panOffset: SIMD2<Float>
+    var scale: Float
+    var filterMode: Int32
+    var backgroundColor: SIMD4<Float>
+}
+
+@MainActor
+public final class MetalImageView: NSView {
+    public var onZoomChanged: ((Double) -> Void)?
+    public var onFileDropped: ((URL) -> Void)?
+    public var onMouseMovedInView: ((NSPoint) -> Void)?
+
+    private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue
+    private let pipelineState: MTLRenderPipelineState
+    private let linearMipSampler: MTLSamplerState
+    private let metalLayer: CAMetalLayer
+
+    private var frameTextures: [MTLTexture] = []
+    private var frameDurations: [TimeInterval] = []
+    private var currentFrameIndex: Int = 0
+    private var frameElapsed: TimeInterval = 0
+    private var lastDisplayLinkTimestamp: CFTimeInterval = 0
+    private var displayLink: CADisplayLink?
+
+    public private(set) var imageSize: CGSize = .zero
+    public private(set) var scale: CGFloat = 1.0 {
+        didSet {
+            onZoomChanged?(Double(scale))
+        }
+    }
+    private var panOffset: CGPoint = .zero // physical pixels, +X right, +Y down
+    private var isAtCustomZoom: Bool = false
+
+    // Mouse click vs drag state
+    private var mouseDownPoint: NSPoint = .zero
+    private var lastDragPoint: NSPoint = .zero
+    private var didDrag: Bool = false
+    private let dragThreshold: CGFloat = 4.0
+
+    // Pinch gesture state
+    private var pinchBaseScale: CGFloat = 1.0
+
+    public var upscaleSmallImages: Bool = true {
+        didSet {
+            if !isAtCustomZoom {
+                resetToDefaultFit()
+            }
+        }
+    }
+
+    public var upscaleFilter: UpscaleFilter = .lanczos3 {
+        didSet {
+            renderNow()
+        }
+    }
+
+    public override var acceptsFirstResponder: Bool { true }
+    public override var isOpaque: Bool { true }
+
+    public override init(frame frameRect: NSRect) {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            fatalError("Metal is required and unavailable on this Mac.")
+        }
+        self.device = device
+        self.commandQueue = queue
+
+        let layer = CAMetalLayer()
+        layer.device = device
+        layer.pixelFormat = .bgra8Unorm_srgb
+        layer.framebufferOnly = true
+        layer.colorspace = CGColorSpace(name: CGColorSpace.displayP3)
+        layer.presentsWithTransaction = false
+        layer.contentsGravity = .resize
+        self.metalLayer = layer
+
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: Self.metalShaderSource, options: nil)
+        } catch {
+            fatalError("Failed to compile Metal shaders: \(error)")
+        }
+
+        let pipelineDesc = MTLRenderPipelineDescriptor()
+        pipelineDesc.vertexFunction = library.makeFunction(name: "fullscreenVertex")
+        pipelineDesc.fragmentFunction = library.makeFunction(name: "imageFragment")
+        pipelineDesc.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
+
+        do {
+            self.pipelineState = try device.makeRenderPipelineState(descriptor: pipelineDesc)
+        } catch {
+            fatalError("Failed to create Metal pipeline state: \(error)")
+        }
+
+        let samplerDesc = MTLSamplerDescriptor()
+        samplerDesc.minFilter = .linear
+        samplerDesc.magFilter = .linear
+        samplerDesc.mipFilter = .linear
+        samplerDesc.sAddressMode = .clampToEdge
+        samplerDesc.tAddressMode = .clampToEdge
+        samplerDesc.maxAnisotropy = 8
+        guard let sampler = device.makeSamplerState(descriptor: samplerDesc) else {
+            fatalError("Failed to create Metal sampler state.")
+        }
+        self.linearMipSampler = sampler
+
+        super.init(frame: frameRect)
+
+        self.wantsLayer = true
+        self.layer = metalLayer
+        self.registerForDraggedTypes([.fileURL])
+
+        let trackingArea = NSTrackingArea(
+            rect: .zero,
+            options: [.activeAlways, .mouseMoved, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        self.addTrackingArea(trackingArea)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopAnimation()
+        }
+    }
+
+    // MARK: - Layout & Backing Scale
+
+    public override func layout() {
+        super.layout()
+        updateDrawableSize()
+        if !isAtCustomZoom {
+            applyDefaultFit(render: false)
+        } else {
+            clampPan()
+        }
+        renderNow()
+    }
+
+    public override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateDrawableSize()
+        if !isAtCustomZoom {
+            applyDefaultFit(render: false)
+        } else {
+            clampPan()
+        }
+        renderNow()
+    }
+
+    private var backingScale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
+    }
+
+    private func updateDrawableSize() {
+        let s = backingScale
+        metalLayer.contentsScale = s
+        let w = max(1, Int((bounds.width * s).rounded()))
+        let h = max(1, Int((bounds.height * s).rounded()))
+        if Int(metalLayer.drawableSize.width) != w || Int(metalLayer.drawableSize.height) != h {
+            metalLayer.drawableSize = CGSize(width: w, height: h)
+        }
+    }
+
+    // MARK: - Image Upload & Animation
+
+    public func display(image: LoadedImage) {
+        stopAnimation()
+        frameTextures.removeAll(keepingCapacity: true)
+        frameDurations.removeAll(keepingCapacity: true)
+        currentFrameIndex = 0
+        frameElapsed = 0
+
+        self.imageSize = CGSize(width: image.width, height: image.height)
+
+        guard let cmdBuf = commandQueue.makeCommandBuffer() else { return }
+        var needsBlit = false
+        let blitEncoder = cmdBuf.makeBlitCommandEncoder()
+
+        for frame in image.frames {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm_srgb,
+                width: frame.width,
+                height: frame.height,
+                mipmapped: true
+            )
+            desc.usage = [.shaderRead]
+            desc.storageMode = .shared
+
+            guard let tex = device.makeTexture(descriptor: desc) else { continue }
+            frame.pixels.withUnsafeBytes { rawBuf in
+                if let ptr = rawBuf.baseAddress {
+                    tex.replace(
+                        region: MTLRegionMake2D(0, 0, frame.width, frame.height),
+                        mipmapLevel: 0,
+                        withBytes: ptr,
+                        bytesPerRow: frame.bytesPerRow
+                    )
+                }
+            }
+            if tex.mipmapLevelCount > 1 {
+                blitEncoder?.generateMipmaps(for: tex)
+                needsBlit = true
+            }
+            frameTextures.append(tex)
+            frameDurations.append(frame.duration)
+        }
+
+        blitEncoder?.endEncoding()
+        if needsBlit {
+            cmdBuf.commit()
+        }
+
+        updateDrawableSize()
+        resetToDefaultFit()
+
+        if frameTextures.count > 1 {
+            startAnimation()
+        }
+    }
+
+    public func clearImage() {
+        stopAnimation()
+        frameTextures.removeAll()
+        frameDurations.removeAll()
+        imageSize = .zero
+        renderNow()
+    }
+
+    private func startAnimation() {
+        stopAnimation()
+        lastDisplayLinkTimestamp = 0
+        let link = self.displayLink(target: self, selector: #selector(animationTick(_:)))
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
+    }
+
+    private func stopAnimation() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func animationTick(_ link: CADisplayLink) {
+        guard frameTextures.count > 1 else {
+            stopAnimation()
+            return
+        }
+        let now = link.timestamp
+        if lastDisplayLinkTimestamp == 0 {
+            lastDisplayLinkTimestamp = now
+            return
+        }
+        let dt = min(now - lastDisplayLinkTimestamp, 0.25)
+        lastDisplayLinkTimestamp = now
+        frameElapsed += dt
+
+        let currentDuration = max(0.016, frameDurations[currentFrameIndex])
+        if frameElapsed >= currentDuration {
+            frameElapsed -= currentDuration
+            currentFrameIndex = (currentFrameIndex + 1) % frameTextures.count
+            renderNow()
+        }
+    }
+
+    // MARK: - Zoom & Pan Controls
+
+    public var fitScale: CGFloat {
+        guard imageSize.width > 0, imageSize.height > 0 else { return 1.0 }
+        let vw = max(1, metalLayer.drawableSize.width)
+        let vh = max(1, metalLayer.drawableSize.height)
+        return min(vw / imageSize.width, vh / imageSize.height)
+    }
+
+    public var defaultScale: CGFloat {
+        let fit = fitScale
+        return upscaleSmallImages ? fit : min(fit, 1.0)
+    }
+
+    public func resetToDefaultFit() {
+        isAtCustomZoom = false
+        applyDefaultFit(render: true)
+    }
+
+    private func applyDefaultFit(render: Bool) {
+        scale = defaultScale
+        panOffset = .zero
+        if render {
+            renderNow()
+        }
+    }
+
+    public func setActualSize(anchoredAt viewPoint: NSPoint? = nil) {
+        let anchor = viewPoint ?? NSPoint(x: bounds.midX, y: bounds.midY)
+        zoom(to: 1.0, anchoredAt: anchor)
+        isAtCustomZoom = abs(scale - defaultScale) > 0.001
+    }
+
+    public func toggleActualSize(anchoredAt viewPoint: NSPoint) {
+        let isCurrentlyActualSize = abs(scale - 1.0) < 0.005
+        if isCurrentlyActualSize {
+            if abs(fitScale - 1.0) > 0.005 {
+                // Toggle back to fit (or upscale-to-fit for small images)
+                scale = fitScale
+                panOffset = .zero
+                isAtCustomZoom = abs(scale - defaultScale) > 0.001
+                renderNow()
+            }
+        } else {
+            zoom(to: 1.0, anchoredAt: viewPoint)
+            isAtCustomZoom = true
+        }
+    }
+
+    public func zoomBy(factor: CGFloat, anchoredAt viewPoint: NSPoint? = nil) {
+        let anchor = viewPoint ?? NSPoint(x: bounds.midX, y: bounds.midY)
+        zoom(to: scale * factor, anchoredAt: anchor)
+        isAtCustomZoom = true
+    }
+
+    private func zoom(to targetScale: CGFloat, anchoredAt viewPoint: NSPoint) {
+        guard imageSize.width > 0, imageSize.height > 0 else { return }
+        let minScale = min(fitScale * 0.25, 0.05)
+        let maxScale: CGFloat = 32.0
+        let newScale = min(max(targetScale, minScale), maxScale)
+        guard newScale != scale else { return }
+
+        let s = backingScale
+        let vw = metalLayer.drawableSize.width
+        let vh = metalLayer.drawableSize.height
+
+        // Convert AppKit bottom-left view point to Metal top-left physical pixel coordinates
+        let cursorX = viewPoint.x * s
+        let cursorY = (bounds.height - viewPoint.y) * s
+
+        let relX = cursorX - vw * 0.5 - panOffset.x
+        let relY = cursorY - vh * 0.5 - panOffset.y
+        let ratio = newScale / scale
+
+        panOffset.x = cursorX - vw * 0.5 - relX * ratio
+        panOffset.y = cursorY - vh * 0.5 - relY * ratio
+
+        scale = newScale
+        clampPan()
+        renderNow()
+    }
+
+    private func clampPan() {
+        let vw = metalLayer.drawableSize.width
+        let vh = metalLayer.drawableSize.height
+        let scaledW = imageSize.width * scale
+        let scaledH = imageSize.height * scale
+
+        if scaledW <= vw {
+            panOffset.x = 0
+        } else {
+            let maxPanX = (scaledW - vw) * 0.5
+            panOffset.x = min(max(panOffset.x, -maxPanX), maxPanX)
+        }
+
+        if scaledH <= vh {
+            panOffset.y = 0
+        } else {
+            let maxPanY = (scaledH - vh) * 0.5
+            panOffset.y = min(max(panOffset.y, -maxPanY), maxPanY)
+        }
+    }
+
+    // MARK: - Mouse & Trackpad Input
+
+    public override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        onMouseMovedInView?(pt)
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        mouseDownPoint = convert(event.locationInWindow, from: nil)
+        lastDragPoint = mouseDownPoint
+        didDrag = false
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let totalDX = pt.x - mouseDownPoint.x
+        let totalDY = pt.y - mouseDownPoint.y
+
+        if !didDrag && hypot(totalDX, totalDY) >= dragThreshold {
+            didDrag = true
+            NSCursor.closedHand.push()
+        }
+
+        if didDrag {
+            let s = backingScale
+            let dx = (pt.x - lastDragPoint.x) * s
+            let dy = -(pt.y - lastDragPoint.y) * s // AppKit Y is up; Metal Y is down
+            panOffset.x += dx
+            panOffset.y += dy
+            clampPan()
+            renderNow()
+            lastDragPoint = pt
+        }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        if didDrag {
+            NSCursor.pop()
+            didDrag = false
+        } else {
+            let pt = convert(event.locationInWindow, from: nil)
+            toggleActualSize(anchoredAt: pt)
+        }
+    }
+
+    public override func scrollWheel(with event: NSEvent) {
+        guard imageSize.width > 0 else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        let settings = AppSettings.shared
+
+        var delta = event.scrollingDeltaY
+        if event.hasPreciseScrollingDeltas {
+            // Trackpad / Magic Mouse fine deltas
+            delta *= 0.012
+        } else {
+            // Discrete mouse scroll wheel steps
+            delta *= 0.14
+        }
+
+        if settings.invertScrollZoom {
+            delta = -delta
+        }
+
+        let sensitivity = settings.scrollZoomSensitivity
+        let factor = exp(delta * sensitivity)
+        guard factor.isFinite, abs(factor - 1.0) > 0.0001 else { return }
+
+        zoom(to: scale * factor, anchoredAt: pt)
+        isAtCustomZoom = true
+    }
+
+    public override func magnify(with event: NSEvent) {
+        guard imageSize.width > 0 else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        if event.phase == .began {
+            pinchBaseScale = scale
+        }
+        let factor = max(0.05, 1.0 + event.magnification)
+        zoom(to: scale * factor, anchoredAt: pt)
+        isAtCustomZoom = true
+    }
+
+    // MARK: - Drag and Drop
+
+    public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL],
+              urls.contains(where: { SupportedImageTypes.isSupported(url: $0) }) else {
+            return []
+        }
+        return .copy
+    }
+
+    public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL],
+              let first = urls.first(where: { SupportedImageTypes.isSupported(url: $0) }) else {
+            return false
+        }
+        onFileDropped?(first)
+        return true
+    }
+
+    // MARK: - On-Demand Metal Rendering
+
+    public func renderNow() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        guard let drawable = metalLayer.nextDrawable() else { return }
+
+        let passDesc = MTLRenderPassDescriptor()
+        passDesc.colorAttachments[0].texture = drawable.texture
+        passDesc.colorAttachments[0].loadAction = .clear
+        passDesc.colorAttachments[0].storeAction = .store
+        passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0.015, green: 0.015, blue: 0.018, alpha: 1.0)
+
+        guard let cmdBuf = commandQueue.makeCommandBuffer(),
+              let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else {
+            return
+        }
+
+        if currentFrameIndex < frameTextures.count {
+            let tex = frameTextures[currentFrameIndex]
+            var uniforms = ShaderUniforms(
+                viewportSize: SIMD2<Float>(Float(metalLayer.drawableSize.width), Float(metalLayer.drawableSize.height)),
+                imageSize: SIMD2<Float>(Float(imageSize.width), Float(imageSize.height)),
+                panOffset: SIMD2<Float>(Float(panOffset.x), Float(panOffset.y)),
+                scale: Float(scale),
+                filterMode: Int32(upscaleFilter.rawValue),
+                backgroundColor: SIMD4<Float>(0.015, 0.015, 0.018, 1.0)
+            )
+
+            encoder.setRenderPipelineState(pipelineState)
+            encoder.setFragmentTexture(tex, index: 0)
+            encoder.setFragmentSamplerState(linearMipSampler, index: 0)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+
+        encoder.endEncoding()
+        cmdBuf.present(drawable)
+        cmdBuf.commit()
+    }
+
+    // MARK: - Metal Shaders (Lanczos-3, Catmull-Rom Bicubic, Mipmap Downscale, 1:1 Exact)
+
+    private static let metalShaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct Uniforms {
+        float2 viewportSize;
+        float2 imageSize;
+        float2 panOffset;
+        float scale;
+        int filterMode; // 0 = Lanczos-3, 1 = Catmull-Rom Bicubic, 2 = Bilinear
+        float4 backgroundColor;
+    };
+
+    struct VertexOut {
+        float4 position [[position]];
+    };
+
+    vertex VertexOut fullscreenVertex(uint vid [[vertex_id]]) {
+        // Full-screen oversized triangle
+        float2 pos[3] = {
+            float2(-1.0, -1.0),
+            float2( 3.0, -1.0),
+            float2(-1.0,  3.0)
+        };
+        VertexOut out;
+        out.position = float4(pos[vid], 0.0, 1.0);
+        return out;
+    }
+
+    inline float lanczos3Weight(float x) {
+        float ax = abs(x);
+        if (ax < 1e-5) return 1.0;
+        if (ax >= 3.0) return 0.0;
+        float pix = M_PI_F * ax;
+        return (sin(pix) * sin(pix / 3.0)) / (pix * pix / 3.0);
+    }
+
+    inline float catmullRomWeight(float x) {
+        float ax = abs(x);
+        if (ax < 1.0) {
+            return (1.5 * ax - 2.5) * ax * ax + 1.0;
+        } else if (ax < 2.0) {
+            return ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0;
+        }
+        return 0.0;
+    }
+
+    inline float4 sampleClamped(texture2d<float> tex, int2 coord, int2 maxCoord) {
+        int2 c = clamp(coord, int2(0), maxCoord);
+        return tex.read(uint2(c));
+    }
+
+    fragment float4 imageFragment(
+        VertexOut in [[stage_in]],
+        texture2d<float> imgTex [[texture(0)]],
+        sampler mipSampler [[sampler(0)]],
+        constant Uniforms& u [[buffer(0)]]
+    ) {
+        float2 centered = in.position.xy - u.viewportSize * 0.5 - u.panOffset;
+        float2 imgPx = centered / u.scale + u.imageSize * 0.5;
+
+        if (imgPx.x < 0.0 || imgPx.y < 0.0 || imgPx.x >= u.imageSize.x || imgPx.y >= u.imageSize.y) {
+            return u.backgroundColor;
+        }
+
+        int2 maxCoord = int2(u.imageSize) - int2(1);
+        float4 sampled;
+
+        if (abs(u.scale - 1.0) < 0.001) {
+            // Exact 1:1 physical pixel mapping
+            sampled = sampleClamped(imgTex, int2(floor(imgPx)), maxCoord);
+        } else if (u.scale < 1.0) {
+            // Hardware mipmapped trilinear downscale with slight crispness bias
+            float2 uv = imgPx / u.imageSize;
+            float lod = max(0.0, log2(1.0 / u.scale) - 0.25);
+            sampled = imgTex.sample(mipSampler, uv, level(lod));
+        } else if (u.filterMode == 0) {
+            // Lanczos-3 6x6 separable upscale in linear light
+            float2 p = imgPx - 0.5;
+            int2 base = int2(floor(p));
+            float2 f = p - float2(base);
+
+            float wx[6];
+            float wy[6];
+            for (int i = 0; i < 6; ++i) {
+                wx[i] = lanczos3Weight(float(i - 2) - f.x);
+                wy[i] = lanczos3Weight(float(i - 2) - f.y);
+            }
+
+            float4 accum = float4(0.0);
+            float wSum = 0.0;
+            for (int j = 0; j < 6; ++j) {
+                float4 rowAccum = float4(0.0);
+                float rowW = 0.0;
+                for (int i = 0; i < 6; ++i) {
+                    float w = wx[i];
+                    rowAccum += sampleClamped(imgTex, base + int2(i - 2, j - 2), maxCoord) * w;
+                    rowW += w;
+                }
+                accum += rowAccum * wy[j];
+                wSum += rowW * wy[j];
+            }
+            sampled = clamp(accum / max(wSum, 1e-5), 0.0, 1.0);
+        } else if (u.filterMode == 1) {
+            // Catmull-Rom Bicubic 4x4 separable upscale in linear light
+            float2 p = imgPx - 0.5;
+            int2 base = int2(floor(p));
+            float2 f = p - float2(base);
+
+            float wx[4];
+            float wy[4];
+            for (int i = 0; i < 4; ++i) {
+                wx[i] = catmullRomWeight(float(i - 1) - f.x);
+                wy[i] = catmullRomWeight(float(i - 1) - f.y);
+            }
+
+            float4 accum = float4(0.0);
+            float wSum = 0.0;
+            for (int j = 0; j < 4; ++j) {
+                float4 rowAccum = float4(0.0);
+                float rowW = 0.0;
+                for (int i = 0; i < 4; ++i) {
+                    float w = wx[i];
+                    rowAccum += sampleClamped(imgTex, base + int2(i - 1, j - 1), maxCoord) * w;
+                    rowW += w;
+                }
+                accum += rowAccum * wy[j];
+                wSum += rowW * wy[j];
+            }
+            sampled = clamp(accum / max(wSum, 1e-5), 0.0, 1.0);
+        } else {
+            // Hardware bilinear upscale
+            float2 uv = imgPx / u.imageSize;
+            sampled = imgTex.sample(mipSampler, uv, level(0.0));
+        }
+
+        // Composite premultiplied RGBA over dark backdrop
+        float3 rgb = sampled.rgb + u.backgroundColor.rgb * (1.0 - sampled.a);
+        return float4(rgb, 1.0);
+    }
+    """
+}

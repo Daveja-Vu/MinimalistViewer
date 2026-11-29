@@ -1,0 +1,170 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+public final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var viewerController: ViewerWindowController?
+    private var settingsWindow: NSWindow?
+    private var didOpenFileOnLaunch = false
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
+
+        let controller = makeViewerController()
+
+        // Support opening a file passed via CLI arguments (e.g. `MinimalistViewer /path/to/photo.jpg`)
+        let cliFiles = CommandLine.arguments.dropFirst().compactMap { arg -> URL? in
+            guard !arg.hasPrefix("-") else { return nil }
+            let url = URL(fileURLWithPath: arg)
+            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        }
+
+        if let first = cliFiles.first {
+            didOpenFileOnLaunch = true
+            controller.open(url: first, launchMode: true)
+        } else if !didOpenFileOnLaunch {
+            // Give Finder's application(_:open:) a brief tick if launched via double-click
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self, !self.didOpenFileOnLaunch else { return }
+                controller.showWindow(nil)
+                controller.window?.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    public func application(_ application: NSApplication, open urls: [URL]) {
+        guard let first = urls.first(where: { SupportedImageTypes.isSupported(url: $0) }) ?? urls.first else {
+            return
+        }
+        let isInitialLaunch = !didOpenFileOnLaunch
+        didOpenFileOnLaunch = true
+        let controller = makeViewerController()
+        controller.open(url: first, launchMode: isInitialLaunch)
+    }
+
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    private func makeViewerController() -> ViewerWindowController {
+        if let existing = viewerController {
+            return existing
+        }
+        let controller = ViewerWindowController()
+        controller.onOpenFileRequested = { [weak self] in
+            self?.openDocument(nil)
+        }
+        controller.onOpenSettingsRequested = { [weak self] in
+            self?.openSettings(nil)
+        }
+        self.viewerController = controller
+        return controller
+    }
+
+    // MARK: - Actions
+
+    @objc public func openDocument(_ sender: Any?) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = SupportedImageTypes.contentTypes
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.message = "Choose an image to view"
+
+        if panel.runModal() == .OK, let url = panel.url {
+            didOpenFileOnLaunch = true
+            let controller = makeViewerController()
+            controller.open(url: url, launchMode: false)
+        }
+    }
+
+    @objc public func openSettings(_ sender: Any?) {
+        if let window = settingsWindow {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let hosting = NSHostingController(rootView: SettingsView())
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Minimalist Viewer Settings"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.center()
+        self.settingsWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc public func toggleFullScreenMenu(_ sender: Any?) {
+        viewerController?.toggleInstantFullScreen()
+    }
+
+    @objc public func nextImageMenu(_ sender: Any?) {
+        viewerController?.showNextImage()
+    }
+
+    @objc public func previousImageMenu(_ sender: Any?) {
+        viewerController?.showPreviousImage()
+    }
+
+    @objc public func deleteImageMenu(_ sender: Any?) {
+        viewerController?.deleteCurrentImage()
+    }
+
+    @objc public func undoDeleteMenu(_ sender: Any?) {
+        viewerController?.undoLastDelete()
+    }
+
+    // MARK: - Menu Bar
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        // App menu
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenuItem.submenu = appMenu
+
+        appMenu.addItem(withTitle: "About Minimalist Viewer", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Settings…", action: #selector(openSettings(_:)), keyEquivalent: ",")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit Minimalist Viewer", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        // File menu
+        let fileMenuItem = NSMenuItem()
+        mainMenu.addItem(fileMenuItem)
+        let fileMenu = NSMenu(title: "File")
+        fileMenuItem.submenu = fileMenu
+
+        fileMenu.addItem(withTitle: "Open…", action: #selector(openDocument(_:)), keyEquivalent: "o")
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle: "Move to Trash", action: #selector(deleteImageMenu(_:)), keyEquivalent: "\u{08}")
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+
+        // Edit menu
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenuItem.submenu = editMenu
+
+        editMenu.addItem(withTitle: "Undo Delete", action: #selector(undoDeleteMenu(_:)), keyEquivalent: "z")
+
+        // View menu
+        let viewMenuItem = NSMenuItem()
+        mainMenu.addItem(viewMenuItem)
+        let viewMenu = NSMenu(title: "View")
+        viewMenuItem.submenu = viewMenu
+
+        viewMenu.addItem(withTitle: "Toggle Full Screen", action: #selector(toggleFullScreenMenu(_:)), keyEquivalent: "f")
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(withTitle: "Next Image", action: #selector(nextImageMenu(_:)), keyEquivalent: "")
+        viewMenu.addItem(withTitle: "Previous Image", action: #selector(previousImageMenu(_:)), keyEquivalent: "")
+
+        NSApp.mainMenu = mainMenu
+    }
+}

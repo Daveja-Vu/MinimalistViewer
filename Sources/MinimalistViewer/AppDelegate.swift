@@ -117,6 +117,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         viewerController?.showPreviousImage()
     }
 
+    @objc public func firstImageMenu(_ sender: Any?) {
+        viewerController?.showFirstImage()
+    }
+
+    @objc public func lastImageMenu(_ sender: Any?) {
+        viewerController?.showLastImage()
+    }
+
     @objc public func deleteImageMenu(_ sender: Any?) {
         viewerController?.deleteCurrentImage()
     }
@@ -172,6 +180,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Next Image", action: #selector(nextImageMenu(_:)), keyEquivalent: "")
         viewMenu.addItem(withTitle: "Previous Image", action: #selector(previousImageMenu(_:)), keyEquivalent: "")
+        viewMenu.addItem(withTitle: "First Image in Folder", action: #selector(firstImageMenu(_:)), keyEquivalent: "")
+        viewMenu.addItem(withTitle: "Last Image in Folder", action: #selector(lastImageMenu(_:)), keyEquivalent: "")
 
         NSApp.mainMenu = mainMenu
     }

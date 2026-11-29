@@ -12,6 +12,8 @@ A fast, minimalist, hardware-accelerated image viewer for macOS built with **Swi
 
 ## Controls & Shortcuts
 
+All keyboard shortcuts can be remapped in **Settings (`⌘,`) → Shortcuts**. Default bindings:
+
 | Input | Action |
 | :--- | :--- |
 | **Click image** | Toggle Actual Size (`1:1` physical pixels) / Fit |
@@ -19,13 +21,15 @@ A fast, minimalist, hardware-accelerated image viewer for macOS built with **Swi
 | **Click & drag** | Pan zoomed image |
 | **`→` / `Space`** | Next image in folder |
 | **`←` / `Shift+Space`** | Previous image in folder |
+| **`Home`** | Jump to first image in folder |
+| **`End`** | Jump to last image in folder |
 | **`DEL` / `⌫`** | Move to Trash (configurable confirmation) |
 | **`⌘Z`** | Undo last Trash delete |
 | **`F`** | Toggle Instant Full-Screen / Windowed |
 | **`U`** | Toggle small-image upscaling |
 | **`I`** | Pin / unpin floating Liquid Glass HUD |
 | **`0` / `1` / `+` / `-`** | Fit / Actual Size / Zoom in & out |
-| **`⌘,`** | Open Settings |
+| **`⌘,`** | Open Settings (General & Shortcuts tabs) |
 | **`ESC`** | Quit immediately |
 
 ---
@@ -96,6 +100,20 @@ cp -R build/MinimalistViewer.app /Applications/
 ```
 
 To set it as your default viewer for an image format, right-click an image in Finder → **Get Info** → **Open with:** select **Minimalist Viewer** → click **Change All…**.
+
+### Gatekeeper / Unsigned App Notice
+
+Minimalist Viewer is ad-hoc signed rather than notarized with an Apple Developer ID. If you download a pre-built `.app` from GitHub Releases, macOS Gatekeeper may warn that the app *"cannot be opened"* or *"is damaged"* because of the download quarantine flag.
+
+You can clear the quarantine attribute in Terminal:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/MinimalistViewer.app
+```
+
+Alternatively, without using Terminal: try opening **Minimalist Viewer** once, dismiss the warning, then go to **System Settings → Privacy & Security**, scroll down to the **Security** section, and click **Open Anyway**.
+
+*(If you build the app locally from source using `./scripts/build_app.sh release`, macOS does not attach a quarantine flag and this step is not needed.)*
 
 ---
 

@@ -312,6 +312,22 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         loadImage(at: folderURLs[currentIndex])
     }
 
+    public func showFirstImage() {
+        guard !folderURLs.isEmpty, currentIndex != 0 else { return }
+        currentIndex = 0
+        hudState.currentIndex = currentIndex
+        loadImage(at: folderURLs[currentIndex])
+    }
+
+    public func showLastImage() {
+        guard !folderURLs.isEmpty else { return }
+        let lastIdx = folderURLs.count - 1
+        guard currentIndex != lastIdx else { return }
+        currentIndex = lastIdx
+        hudState.currentIndex = currentIndex
+        loadImage(at: folderURLs[currentIndex])
+    }
+
     private func triggerPrefetch() {
         guard folderURLs.count > 1 else { return }
         var toPrefetch: [URL] = []
@@ -566,71 +582,47 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
     // MARK: - Keyboard Handling
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-
-        // Ignore shortcuts with Command/Control/Option so menu items still work
-        if flags.contains(.command) || flags.contains(.control) || flags.contains(.option) {
+        guard let action = KeyBindingStore.shared.action(for: event) else {
             return false
         }
 
-        switch event.keyCode {
-        case 53: // ESC
+        switch action {
+        case .quitOrClose:
             if settings.escQuitsApp {
                 NSApp.terminate(nil)
             } else {
                 close()
             }
-            return true
-        case 124: // Right Arrow
+        case .nextImage, .nextImageAlt:
             showNextImage()
-            return true
-        case 123: // Left Arrow
+        case .previousImage, .previousImageAlt:
             showPreviousImage()
-            return true
-        case 49: // Space (Shift+Space goes backward)
-            if flags.contains(.shift) {
-                showPreviousImage()
-            } else {
-                showNextImage()
-            }
-            return true
-        case 51, 117: // Delete (Backspace) or Forward Delete (DEL)
+        case .firstImage:
+            showFirstImage()
+        case .lastImage:
+            showLastImage()
+        case .deleteImage, .deleteImageAlt:
             deleteCurrentImage()
-            return true
-        default:
-            break
-        }
-
-        guard let chars = event.charactersIgnoringModifiers?.lowercased() else { return false }
-        switch chars {
-        case "f":
+        case .toggleFullScreen:
             toggleInstantFullScreen()
-            return true
-        case "0":
+        case .resetFit:
             metalView.resetToDefaultFit()
-            return true
-        case "1":
+        case .actualSize:
             metalView.setActualSize()
-            return true
-        case "+", "=":
+        case .zoomIn:
             metalView.zoomBy(factor: 1.25)
-            return true
-        case "-", "_":
+        case .zoomOut:
             metalView.zoomBy(factor: 0.8)
-            return true
-        case "u":
+        case .toggleUpscale:
             settings.upscaleSmallImages.toggle()
-            return true
-        case "i":
+        case .toggleHUD:
             hudPinnedVisible.toggle()
             hudState.isVisible = hudPinnedVisible
             if !hudPinnedVisible {
                 scheduleHUDHide()
             }
-            return true
-        default:
-            return false
         }
+        return true
     }
 
     // MARK: - Auto-Hiding HUD

@@ -5,10 +5,26 @@ import UniformTypeIdentifiers
 public struct SettingsView: View {
     @Bindable var settings = AppSettings.shared
     @Bindable var modelManager = CoreMLModelManager.shared
+    @Bindable var keyBindings = KeyBindingStore.shared
 
     public init() {}
 
     public var body: some View {
+        TabView {
+            generalTab
+                .tabItem {
+                    Label("General", systemImage: "gearshape")
+                }
+
+            ShortcutsSettingsTab(keyBindings: keyBindings)
+                .tabItem {
+                    Label("Shortcuts", systemImage: "keyboard")
+                }
+        }
+        .frame(width: 540, height: 610)
+    }
+
+    private var generalTab: some View {
         Form {
             Section("Window & Launch") {
                 Toggle("Open files in instant full-screen (toolbars hidden)", isOn: $settings.openInFullScreen)
@@ -36,7 +52,7 @@ public struct SettingsView: View {
 
             Section("Navigation & File Actions") {
                 Toggle("Loop when reaching start/end of folder", isOn: $settings.loopFolderNavigation)
-                Toggle("Ask for confirmation before deleting (DEL)", isOn: $settings.confirmBeforeDelete)
+                Toggle("Ask for confirmation before deleting", isOn: $settings.confirmBeforeDelete)
                 Toggle("Skip confirmation when Trash is unavailable", isOn: $settings.allowImmediatePermanentDelete)
                 Label(
                     "Warning: When enabled, deleting files on network shares or volumes without Trash will permanently erase them immediately and cannot be undone.",
@@ -54,26 +70,8 @@ public struct SettingsView: View {
                         .frame(width: 36, alignment: .trailing)
                 }
             }
-
-            Section("Shortcuts") {
-                VStack(alignment: .leading, spacing: 6) {
-                    shortcutRow("Click Image", "Toggle Actual Size (1:1) / Fit")
-                    shortcutRow("Scroll Wheel / Pinch", "Zoom at cursor")
-                    shortcutRow("Click & Drag", "Pan image")
-                    shortcutRow("← / → / Space", "Previous / Next image in folder")
-                    shortcutRow("DEL / ⌫", "Move image to Trash")
-                    shortcutRow("⌘Z", "Undo last Trash delete")
-                    shortcutRow("F", "Toggle Full-Screen / Windowed")
-                    shortcutRow("U", "Toggle Small-Image Upscaling")
-                    shortcutRow("I", "Pin / Unpin Floating HUD")
-                    shortcutRow("0 / 1 / + / -", "Fit / Actual Size / Zoom")
-                    shortcutRow("ESC", "Quit Viewer")
-                }
-                .font(.caption)
-            }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 690)
     }
 
     @ViewBuilder
@@ -194,14 +192,147 @@ public struct SettingsView: View {
             modelManager.importCustomModel(from: url)
         }
     }
+}
 
-    private func shortcutRow(_ keys: String, _ desc: String) -> some View {
+@MainActor
+@Observable
+private final class ShortcutRecorderController {
+    var recordingAction: ViewerAction? = nil
+    private var keyMonitor: Any? = nil
+
+    func startRecording(for action: ViewerAction, store: KeyBindingStore) {
+        stopRecording()
+        recordingAction = action
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let captured = KeyBinding(event: event)
+            store.setBinding(captured, for: action)
+            self?.stopRecording()
+            return nil
+        }
+    }
+
+    func stopRecording() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+        recordingAction = nil
+    }
+}
+
+private struct ShortcutsSettingsTab: View {
+    @Bindable var keyBindings: KeyBindingStore
+    @Bindable var recorder = ShortcutRecorderController()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    ForEach(ViewerAction.allCases) { action in
+                        shortcutRow(for: action)
+                    }
+                } header: {
+                    Text("Keyboard Shortcuts — click any key to remap")
+                }
+
+                Section("Mouse, Trackpad & Menu") {
+                    staticRow("Click Image", "Toggle Actual Size (1:1) / Fit")
+                    staticRow("Scroll Wheel / Pinch", "Zoom at cursor")
+                    staticRow("Click & Drag", "Pan image")
+                    staticRow("⌘Z", "Undo last Trash delete")
+                    staticRow("⌘O / ⌘,", "Open Image / Settings")
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            HStack {
+                if recorder.recordingAction != nil {
+                    Text("Press any key combination to bind…")
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+                } else {
+                    Text("Changes save and apply immediately.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Reset All to Defaults") {
+                    recorder.stopRecording()
+                    keyBindings.resetAllToDefaults()
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .onDisappear {
+            recorder.stopRecording()
+        }
+    }
+
+    private func shortcutRow(for action: ViewerAction) -> some View {
+        let current = keyBindings.binding(for: action)
+        let isRecording = (recorder.recordingAction == action)
+        let isModified = (current != action.defaultBinding)
+        let conflict = keyBindings.conflictingAction(for: current, excluding: action)
+
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(action.label)
+                if let conflict {
+                    Text("Conflicts with \(conflict.label)")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Spacer()
+
+            if isModified && !isRecording {
+                Button {
+                    keyBindings.resetBinding(for: action)
+                } label: {
+                    Image(systemName: "arrow.uturn.backward.circle")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Reset to default (\(action.defaultBinding.displayString))")
+            }
+
+            Button {
+                if isRecording {
+                    recorder.stopRecording()
+                } else {
+                    recorder.startRecording(for: action, store: keyBindings)
+                }
+            } label: {
+                Text(isRecording ? "Press key…" : current.displayString)
+                    .font(.system(.caption, design: .rounded).weight(.semibold))
+                    .frame(minWidth: 74)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(isRecording ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.08))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(isRecording ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func staticRow(_ keys: String, _ desc: String) -> some View {
         HStack {
-            Text(keys)
-                .fontWeight(.semibold)
-                .foregroundStyle(.primary)
-                .frame(width: 140, alignment: .leading)
             Text(desc)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(keys)
+                .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
         }
     }

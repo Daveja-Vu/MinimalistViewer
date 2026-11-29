@@ -1,4 +1,4 @@
-# Minimalist Viewer
+# MinimalistViewer
 
 A fast, minimalist (mostly), hardware-accelerated image viewer for macOS built with **Swift, AppKit, Metal, MetalFX, and Core ML**.
 
@@ -64,12 +64,12 @@ When **Neural** is selected in Settings, you can choose between four model slots
 
 ## Importing Custom Core ML Models
 
-Minimalist Viewer dynamically inspects image-to-image and 4D tensor (`[1, 3, H, W]`) Core ML super-resolution models and automatically handles overlapped tiling on the Apple Neural Engine.
+MinimalistViewer dynamically inspects image-to-image and 4D tensor (`[1, 3, H, W]`) Core ML super-resolution models and automatically handles overlapped tiling on the Apple Neural Engine.
 
 ### Option A — Import a Pre-Converted Core ML Model
 1. Download any Core ML super-resolution model (`.mlpackage`, `.mlmodel`, or `.mlmodelc`).
 2. Open **Settings (`⌘,`) → Neural → Custom**.
-3. Click **Import Core ML Model…** and select the file or `.mlpackage` bundle. Minimalist Viewer compiles and caches it locally in `~/Library/Application Support/MinimalistViewer/Models/`.
+3. Click **Import Core ML Model…** and select the file or `.mlpackage` bundle. MinimalistViewer compiles and caches it locally in `~/Library/Application Support/MinimalistViewer/Models/`.
 
 ### Option B — Convert Any OpenModelDB PyTorch Model (`.pth` / `.safetensors`)
 Use the included conversion script ([scripts/convert_to_coreml.py](scripts/convert_to_coreml.py)) with [`uv`](https://docs.astral.sh/uv/) (no global Python setup needed):
@@ -110,11 +110,11 @@ rm -rf /Applications/MinimalistViewer.app
 cp -R build/MinimalistViewer.app /Applications/
 ```
 
-To set it as your default viewer for an image format, right-click an image in Finder → **Get Info** → **Open with:** select **Minimalist Viewer** → click **Change All…**.
+To set it as your default viewer for an image format, right-click an image in Finder → **Get Info** → **Open with:** select **MinimalistViewer** → click **Change All…**.
 
 ### Gatekeeper / Unsigned App Notice
 
-Minimalist Viewer is ad-hoc signed rather than notarized with an Apple Developer ID. If you download a pre-built `.app` from GitHub Releases, macOS Gatekeeper may warn that the app *"cannot be opened"* or *"is damaged"* because of the download quarantine flag.
+MinimalistViewer is ad-hoc signed rather than notarized with an Apple Developer ID. If you download a pre-built `.app` from GitHub Releases, macOS Gatekeeper may warn that the app *"cannot be opened"* or *"is damaged"* because of the download quarantine flag.
 
 You can clear the quarantine attribute in Terminal:
 
@@ -122,7 +122,7 @@ You can clear the quarantine attribute in Terminal:
 xattr -dr com.apple.quarantine /Applications/MinimalistViewer.app
 ```
 
-Alternatively, without using Terminal: try opening **Minimalist Viewer** once, dismiss the warning, then go to **System Settings → Privacy & Security**, scroll down to the **Security** section, and click **Open Anyway**.
+Alternatively, without using Terminal: try opening **MinimalistViewer** once, dismiss the warning, then go to **System Settings → Privacy & Security**, scroll down to the **Security** section, and click **Open Anyway**.
 
 *(If you build the app locally from source using `./scripts/build_app.sh release`, macOS does not attach a quarantine flag and this step is not needed.)*
 
@@ -130,6 +130,6 @@ Alternatively, without using Terminal: try opening **Minimalist Viewer** once, d
 
 ## Licenses & Attribution
 
-- **Minimalist Viewer:** Licensed under the [GNU General Public License v3.0](LICENSE).
+- **MinimalistViewer:** Licensed under the [GNU General Public License v3.0](LICENSE).
 - **Bundled Model (`2xNomosUni_span_multijpg`):** Created by Philip Hofmann ([Phips](https://huggingface.co/Phips/2xNomosUni_span_multijpg)), converted to Core ML FP16, and redistributed under the [Creative Commons Attribution 4.0 International (CC-BY-4.0)](https://creativecommons.org/licenses/by/4.0/) license.
 - **Optional Downloadable Models (`Real-ESRGAN x4v3` & `x4plus`):** Created by Xintao Wang et al. ([xinntao/Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)), licensed under the BSD-3-Clause license.

@@ -16,7 +16,13 @@ public enum ViewerAction: String, CaseIterable, Identifiable, Codable, Sendable 
     case actualSize
     case zoomIn
     case zoomOut
+    case rotateCW
+    case rotateCCW
+    case flipHorizontal
+    case flipVertical
     case toggleUpscale
+    case compareBaseline
+    case cycleScalingFilter
     case toggleHUD
     case quitOrClose
 
@@ -37,7 +43,13 @@ public enum ViewerAction: String, CaseIterable, Identifiable, Codable, Sendable 
         case .actualSize: return "Actual Size (1:1)"
         case .zoomIn: return "Zoom In"
         case .zoomOut: return "Zoom Out"
+        case .rotateCW: return "Rotate 90° Clockwise"
+        case .rotateCCW: return "Rotate 90° Counterclockwise"
+        case .flipHorizontal: return "Flip Horizontal (Mirror)"
+        case .flipVertical: return "Flip Vertical"
         case .toggleUpscale: return "Toggle Small-Image Upscaling"
+        case .compareBaseline: return "A/B Compare Scaling (Baseline)"
+        case .cycleScalingFilter: return "Cycle Upscaler / Downscaler"
         case .toggleHUD: return "Pin / Unpin Floating HUD"
         case .quitOrClose: return "Quit / Close Viewer"
         }
@@ -58,7 +70,13 @@ public enum ViewerAction: String, CaseIterable, Identifiable, Codable, Sendable 
         case .actualSize: return KeyBinding(keyCode: 18, modifiers: []) // 1
         case .zoomIn: return KeyBinding(keyCode: 24, modifiers: []) // = / +
         case .zoomOut: return KeyBinding(keyCode: 27, modifiers: []) // -
+        case .rotateCW: return KeyBinding(keyCode: 15, modifiers: []) // R
+        case .rotateCCW: return KeyBinding(keyCode: 15, modifiers: [.shift]) // Shift+R
+        case .flipHorizontal: return KeyBinding(keyCode: 4, modifiers: []) // H
+        case .flipVertical: return KeyBinding(keyCode: 9, modifiers: []) // V
         case .toggleUpscale: return KeyBinding(keyCode: 32, modifiers: []) // U
+        case .compareBaseline: return KeyBinding(keyCode: 8, modifiers: []) // C
+        case .cycleScalingFilter: return KeyBinding(keyCode: 1, modifiers: []) // S
         case .toggleHUD: return KeyBinding(keyCode: 34, modifiers: []) // I
         case .quitOrClose: return KeyBinding(keyCode: 53, modifiers: []) // ESC
         }

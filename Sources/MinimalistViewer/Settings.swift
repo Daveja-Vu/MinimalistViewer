@@ -46,6 +46,29 @@ public enum UpscaleFilter: Int, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum DownscaleFilter: Int, CaseIterable, Identifiable, Sendable {
+    case lanczosMPS = 0
+    case mipmaps = 1
+
+    public var id: Int { rawValue }
+
+    public var shortName: String {
+        switch self {
+        case .lanczosMPS: return "Lanczos (MPS)"
+        case .mipmaps: return "Hardware Mipmaps"
+        }
+    }
+
+    public var filterDescription: String {
+        switch self {
+        case .lanczosMPS:
+            return "Apple Metal Performance Shaders Lanczos downscaling in 16-bit linear float. Crisper fine detail on high-res photos, especially on non-Retina displays."
+        case .mipmaps:
+            return "Hardware trilinear mipmap pyramid in linear light. Fastest continuous zoom with smooth anti-aliasing."
+        }
+    }
+}
+
 public enum NeuralModelPreset: String, CaseIterable, Identifiable, Sendable {
     case natural2x = "natural2x"
     case fastX4v3 = "fast"
@@ -105,6 +128,10 @@ public final class AppSettings {
         didSet { defaults.set(upscaleFilter.rawValue, forKey: Keys.upscaleFilter) }
     }
 
+    public var downscaleFilter: DownscaleFilter {
+        didSet { defaults.set(downscaleFilter.rawValue, forKey: Keys.downscaleFilter) }
+    }
+
     public var scrollZoomSensitivity: Double {
         didSet { defaults.set(scrollZoomSensitivity, forKey: Keys.scrollZoomSensitivity) }
     }
@@ -145,6 +172,7 @@ public final class AppSettings {
         static let openInFullScreen = "openInFullScreen"
         static let upscaleSmallImages = "upscaleSmallImages"
         static let upscaleFilter = "upscaleFilter"
+        static let downscaleFilter = "downscaleFilter"
         static let scrollZoomSensitivity = "scrollZoomSensitivity"
         static let invertScrollZoom = "invertScrollZoom"
         static let loopFolderNavigation = "loopFolderNavigation"
@@ -161,6 +189,7 @@ public final class AppSettings {
             Keys.openInFullScreen: true,
             Keys.upscaleSmallImages: true,
             Keys.upscaleFilter: UpscaleFilter.lanczos3.rawValue,
+            Keys.downscaleFilter: DownscaleFilter.lanczosMPS.rawValue,
             Keys.scrollZoomSensitivity: 1.0,
             Keys.invertScrollZoom: false,
             Keys.loopFolderNavigation: true,
@@ -175,6 +204,7 @@ public final class AppSettings {
         self.openInFullScreen = defaults.bool(forKey: Keys.openInFullScreen)
         self.upscaleSmallImages = defaults.bool(forKey: Keys.upscaleSmallImages)
         self.upscaleFilter = UpscaleFilter(rawValue: defaults.integer(forKey: Keys.upscaleFilter)) ?? .lanczos3
+        self.downscaleFilter = DownscaleFilter(rawValue: defaults.integer(forKey: Keys.downscaleFilter)) ?? .lanczosMPS
         self.scrollZoomSensitivity = defaults.double(forKey: Keys.scrollZoomSensitivity)
         self.invertScrollZoom = defaults.bool(forKey: Keys.invertScrollZoom)
         self.loopFolderNavigation = defaults.bool(forKey: Keys.loopFolderNavigation)

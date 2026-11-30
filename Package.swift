@@ -17,6 +17,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalFX"),
+                .linkedFramework("MetalPerformanceShaders"),
                 .linkedFramework("CoreML"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("QuartzCore"),

@@ -80,6 +80,7 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         metal.autoresizingMask = [.width, .height]
         metal.upscaleSmallImages = settings.upscaleSmallImages
         metal.upscaleFilter = settings.upscaleFilter
+        metal.downscaleFilter = settings.downscaleFilter
         metal.neuralStrength = Float(settings.neuralStrength)
         self.metalView = metal
 
@@ -193,6 +194,7 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         withObservationTracking {
             _ = settings.upscaleSmallImages
             _ = settings.upscaleFilter
+            _ = settings.downscaleFilter
             _ = settings.neuralModelPreset
             _ = settings.neuralStrength
             _ = CoreMLModelManager.shared.installedPresets
@@ -206,6 +208,7 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
 
                 self.metalView.upscaleSmallImages = self.settings.upscaleSmallImages
                 self.metalView.upscaleFilter = self.settings.upscaleFilter
+                self.metalView.downscaleFilter = self.settings.downscaleFilter
                 self.metalView.neuralStrength = Float(self.settings.neuralStrength)
                 if (presetChanged || installedChanged) && self.settings.upscaleFilter == .neuralEngine && CoreMLModelManager.shared.activeModelURL != nil {
                     self.metalView.refreshNeuralUpscaleIfNeeded()
@@ -613,8 +616,20 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
             metalView.zoomBy(factor: 1.25)
         case .zoomOut:
             metalView.zoomBy(factor: 0.8)
+        case .rotateCW:
+            rotateImage(quarterTurnsDelta: 1)
+        case .rotateCCW:
+            rotateImage(quarterTurnsDelta: -1)
+        case .flipHorizontal:
+            toggleFlipHorizontal()
+        case .flipVertical:
+            toggleFlipVertical()
         case .toggleUpscale:
             settings.upscaleSmallImages.toggle()
+        case .compareBaseline:
+            toggleBaselineCompare()
+        case .cycleScalingFilter:
+            cycleScalingFilter()
         case .toggleHUD:
             hudPinnedVisible.toggle()
             hudState.isVisible = hudPinnedVisible
@@ -623,6 +638,116 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
             }
         }
         return true
+    }
+
+    public func rotateImage(quarterTurnsDelta: Int) {
+        guard hudState.hasImage else { return }
+        metalView.rotate(quarterTurnsDelta: quarterTurnsDelta)
+        let degrees = metalView.rotationQuarterTurns * 90
+        if degrees == 0 {
+            showToast("Rotation Reset (0°)")
+        } else {
+            showToast("Rotated \(degrees)°")
+        }
+    }
+
+    public func toggleFlipHorizontal() {
+        guard hudState.hasImage else { return }
+        metalView.toggleFlipHorizontal()
+        showToast(metalView.isFlippedHorizontal ? "Mirrored (Horizontal Flip)" : "Horizontal Flip Reset")
+    }
+
+    public func toggleFlipVertical() {
+        guard hudState.hasImage else { return }
+        metalView.toggleFlipVertical()
+        showToast(metalView.isFlippedVertical ? "Flipped Vertically" : "Vertical Flip Reset")
+    }
+
+    public func copyCurrentImageToClipboard() {
+        guard let url = currentImageURL, hudState.hasImage else { return }
+        let fileName = url.lastPathComponent
+
+        Task { [weak self] in
+            let copied: Bool = await Task.detached(priority: .userInitiated) {
+                let image = NSImage(contentsOf: url)
+                return await MainActor.run {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    var items: [NSPasteboardWriting] = [url as NSURL]
+                    if let image {
+                        items.append(image)
+                    }
+                    return pb.writeObjects(items)
+                }
+            }.value
+
+            guard let self else { return }
+            if copied {
+                self.showToast("Copied \(fileName) to Clipboard")
+            } else {
+                self.showToast("Failed to copy \(fileName)", isWarning: true)
+            }
+        }
+    }
+
+    public func revealCurrentImageInFinder() {
+        guard let url = currentImageURL, hudState.hasImage else { return }
+        if isInstantFullScreen {
+            NSApp.presentationOptions = []
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    private var activeUpscalerDisplayLabel: String {
+        if settings.upscaleFilter == .neuralEngine {
+            let preset = settings.neuralModelPreset
+            let modelName = preset == .custom ? CoreMLModelManager.shared.customModelName : preset.shortName
+            let pct = Int((settings.neuralStrength * 100).rounded())
+            return "Neural (\(modelName), \(pct)%)"
+        }
+        return settings.upscaleFilter.shortName
+    }
+
+    private func toggleBaselineCompare() {
+        guard hudState.hasImage else { return }
+        if abs(metalView.scale - 1.0) <= 0.001 {
+            showToast("1:1 Actual Size — no scaling active")
+            return
+        }
+
+        metalView.isComparingBaseline.toggle()
+        if metalView.scale < 0.999 {
+            if metalView.isComparingBaseline {
+                showToast("Compare: Hardware Mipmaps (Baseline)")
+            } else {
+                showToast("Active: \(settings.downscaleFilter.shortName)")
+            }
+        } else {
+            if metalView.isComparingBaseline {
+                showToast("Compare: Lanczos-3 (Baseline)")
+            } else {
+                showToast("Active: \(activeUpscalerDisplayLabel)")
+            }
+        }
+    }
+
+    private func cycleScalingFilter() {
+        guard hudState.hasImage else { return }
+        metalView.isComparingBaseline = false
+
+        if metalView.scale < 0.999 {
+            let all = DownscaleFilter.allCases
+            if let idx = all.firstIndex(of: settings.downscaleFilter) {
+                settings.downscaleFilter = all[(idx + 1) % all.count]
+            }
+            showToast("Downscaler: \(settings.downscaleFilter.shortName)")
+        } else {
+            let all = UpscaleFilter.allCases
+            if let idx = all.firstIndex(of: settings.upscaleFilter) {
+                settings.upscaleFilter = all[(idx + 1) % all.count]
+            }
+            showToast("Upscaler: \(activeUpscalerDisplayLabel)")
+        }
     }
 
     // MARK: - Auto-Hiding HUD

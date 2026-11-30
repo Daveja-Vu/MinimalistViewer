@@ -34,7 +34,7 @@ public struct SettingsView: View {
 
             Section("Scaling & Hardware Acceleration") {
                 Toggle("Upscale small images to fill screen", isOn: $settings.upscaleSmallImages)
-                Picker("Metal Upscaling Filter", selection: $settings.upscaleFilter) {
+                Picker("Upscaling Filter", selection: $settings.upscaleFilter) {
                     ForEach(UpscaleFilter.allCases) { filter in
                         Text(filter.shortName).tag(filter)
                     }
@@ -48,6 +48,19 @@ public struct SettingsView: View {
                 if settings.upscaleFilter == .neuralEngine {
                     neuralModelControls
                 }
+
+                Divider()
+
+                Picker("Downscaling Filter", selection: $settings.downscaleFilter) {
+                    ForEach(DownscaleFilter.allCases) { filter in
+                        Text(filter.shortName).tag(filter)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text(settings.downscaleFilter.filterDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("Navigation & File Actions") {
@@ -239,6 +252,8 @@ private struct ShortcutsSettingsTab: View {
                     staticRow("Click Image", "Toggle Actual Size (1:1) / Fit")
                     staticRow("Scroll Wheel / Pinch", "Zoom at cursor")
                     staticRow("Click & Drag", "Pan image")
+                    staticRow("⌘C", "Copy image to clipboard")
+                    staticRow("⌘R", "Reveal image in Finder")
                     staticRow("⌘Z", "Undo last Trash delete")
                     staticRow("⌘O / ⌘,", "Open Image / Settings")
                 }

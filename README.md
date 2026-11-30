@@ -10,7 +10,7 @@ A fast, minimalist (mostly), hardware-accelerated image viewer for macOS built w
 ## Features
 
 - **Apple Silicon Hardware Acceleration:** Uses `ImageIO` hardware decoders (`JPG`, `PNG`, `HEIC/HEIF`, `GIF`, `WebP`, `AVIF`, `TIFF`, `BMP`, `ICO`, `JP2` — non-RAW) with EXIF orientation and Display P3 color support, rendered on-demand on the GPU with Metal (0% idle CPU/GPU).
-- **Five GPU & Neural Engine Upscaling Modes:** Exact 1:1 physical pixel rendering, hardware mipmapped downscaling for large images, and selectable **Lanczos-3**, **Bicubic**, **Bilinear**, **MetalFX Spatial**, and **Core ML Neural Engine** upscaling for small images.
+- **Five GPU & Neural Engine Upscaling Modes + Sharp MPS Downscaling:** Exact 1:1 physical pixel rendering, 16-bit linear-float **MPS Lanczos** or **Hardware Mipmap** downscaling for large images, and selectable **Lanczos-3**, **Bicubic**, **Bilinear**, **MetalFX Spatial**, and **Core ML Neural Engine** upscaling for small images.
 - **Instant Full-Screen & Liquid Glass Chrome:** Opens double-clicked images directly in instant borderless full-screen with toolbars hidden and an auto-hiding **Liquid Glass** floating HUD on bottom hover.
 - **Remote-Share Friendly:** Non-sandboxed with async, non-`mmap` I/O for mounted SMB/NFS/WebDAV network shares.
 - **Fast Culling & Undo:** Move images to Trash with `DEL` / `⌫` and restore with `⌘Z` (with configurable confirmation and safe permanent-delete handling for shares without Trash support).
@@ -30,6 +30,12 @@ All keyboard shortcuts can be remapped in **Settings (`⌘,`) → Shortcuts**. D
 | **`End`** | Jump to last image in folder |
 | **`DEL` / `⌫`** | Move to Trash (configurable confirmation) |
 | **`⌘Z`** | Undo last Trash delete |
+| **`⌘C`** | Copy current image to clipboard |
+| **`⌘R`** | Reveal current image in Finder |
+| **`R` / `⇧R`** | Rotate 90° clockwise / counterclockwise (instant GPU view rotation) |
+| **`H` / `V`** | Mirror horizontally / flip vertically (instant GPU flip) |
+| **`C`** | Instant A/B compare active scaler against baseline (0 ms) |
+| **`S`** | Cycle active upscaler / downscaler live |
 | **`F`** | Toggle Instant Full-Screen / Windowed |
 | **`U`** | Toggle small-image upscaling |
 | **`I`** | Pin / unpin floating Liquid Glass HUD |
@@ -39,9 +45,11 @@ All keyboard shortcuts can be remapped in **Settings (`⌘,`) → Shortcuts**. D
 
 ---
 
-## Upscaling Options
+## Scaling Options
 
-Open **Settings (`⌘,`) → Scaling & Hardware Acceleration** to switch upscalers live while viewing any image:
+Open **Settings (`⌘,`) → General → Scaling & Hardware Acceleration** to switch upscalers and downscalers live while viewing any image (or tap **`C`** for instant A/B baseline comparison and **`S`** to cycle filters):
+
+### Upscaling (Small Images)
 
 | Upscaler | Hardware | Description |
 | :--- | :--- | :--- |
@@ -50,6 +58,13 @@ Open **Settings (`⌘,`) → Scaling & Hardware Acceleration** to switch upscale
 | **Bilinear** | Metal GPU | Fastest hardware texture filtering. Softer edges with minimal GPU work. |
 | **MetalFX** | MetalFX GPU | Apple's edge-aware spatial scaler (up to 4×, transitioning to Lanczos-3 at higher zoom). Great for diagonal edges and clean 1.5×–2× upscales. |
 | **Neural** | Apple Neural Engine (Core ML) | AI super-resolution running asynchronously on the ANE. Renders instantly with Lanczos-3, then swaps in the enhanced texture. Includes a live **Neural Strength (0%–100%)** GPU blend slider to keep natural film grain and prevent over-smoothing. |
+
+### Downscaling (Large Images)
+
+| Downscaler | Hardware | Description |
+| :--- | :--- | :--- |
+| **Lanczos (MPS)** | Metal Performance Shaders GPU | Apple `MPSImageLanczosScale` in 16-bit linear float. Crisper fine detail on high-res photos, especially on non-Retina external monitors. |
+| **Hardware Mipmaps** | Metal GPU | Linear-light hardware trilinear mipmap pyramid. Ultra-fast continuous zoom with smooth anti-aliasing. |
 
 ### Neural Engine Models
 

@@ -1,6 +1,7 @@
 import AppKit
 import Metal
 import MetalFX
+import MetalPerformanceShaders
 import QuartzCore
 import simd
 
@@ -12,6 +13,8 @@ private struct ShaderUniforms {
     var filterMode: Int32
     var neuralBlend: Float
     var neuralScaleFactor: Float
+    var rotationQuarterTurns: Int32
+    var flipMask: Int32 // bit 0 = horizontal (mirror), bit 1 = vertical
     var backgroundColor: SIMD4<Float>
 }
 
@@ -45,6 +48,13 @@ public final class MetalImageView: NSView {
     private var metalFXOutputHeight: Int = 0
     private var metalFXLastSourceTexture: ObjectIdentifier?
 
+    // Cached MPS Lanczos downscaler state (16-bit linear float)
+    private let mpsLanczosScaler: MPSImageLanczosScale
+    private var mpsOutputTexture: MTLTexture?
+    private var mpsOutputWidth: Int = 0
+    private var mpsOutputHeight: Int = 0
+    private var mpsLastSourceTexture: ObjectIdentifier?
+
     // Async Core ML Neural Engine super-resolution state
     private var currentLoadedImage: LoadedImage?
     private var neuralTexture: MTLTexture?
@@ -52,6 +62,9 @@ public final class MetalImageView: NSView {
     private var neuralTask: Task<Void, Never>?
 
     public private(set) var imageSize: CGSize = .zero
+    public private(set) var rotationQuarterTurns: Int = 0 // 0, 1 (90° CW), 2 (180°), 3 (270° CW)
+    public private(set) var isFlippedHorizontal: Bool = false
+    public private(set) var isFlippedVertical: Bool = false
     public private(set) var scale: CGFloat = 1.0 {
         didSet {
             onZoomChanged?(Double(scale))
@@ -98,6 +111,23 @@ public final class MetalImageView: NSView {
         }
     }
 
+    public var downscaleFilter: DownscaleFilter = .lanczosMPS {
+        didSet {
+            if downscaleFilter != .lanczosMPS {
+                invalidateMPSCache()
+            }
+            renderNow()
+        }
+    }
+
+    /// When true, temporarily renders with the standard baseline (Lanczos-3 upscale / Hardware Mipmaps downscale)
+    /// without clearing cached Neural, MetalFX, or MPS GPU textures so A/B toggling is instant (0 ms).
+    public var isComparingBaseline: Bool = false {
+        didSet {
+            renderNow()
+        }
+    }
+
     public override var acceptsFirstResponder: Bool { true }
     public override var isOpaque: Bool { true }
 
@@ -108,6 +138,7 @@ public final class MetalImageView: NSView {
         }
         self.device = device
         self.commandQueue = queue
+        self.mpsLanczosScaler = MPSImageLanczosScale(device: device)
 
         let layer = CAMetalLayer()
         layer.device = device
@@ -217,7 +248,12 @@ public final class MetalImageView: NSView {
 
     public func display(image: LoadedImage) {
         stopAnimation()
+        isComparingBaseline = false
+        rotationQuarterTurns = 0
+        isFlippedHorizontal = false
+        isFlippedVertical = false
         invalidateMetalFXCache()
+        invalidateMPSCache()
         invalidateNeuralCache()
         currentLoadedImage = image
         frameTextures.removeAll(keepingCapacity: true)
@@ -278,6 +314,7 @@ public final class MetalImageView: NSView {
     public func clearImage() {
         stopAnimation()
         invalidateMetalFXCache()
+        invalidateMPSCache()
         invalidateNeuralCache()
         currentLoadedImage = nil
         frameTextures.removeAll()
@@ -384,6 +421,69 @@ public final class MetalImageView: NSView {
         self.neuralTexture = tex
         self.neuralScaleFactor = CGFloat(frame.width) / CGFloat(max(1, originalWidth))
         renderNow()
+    }
+
+    private func invalidateMPSCache() {
+        mpsOutputTexture = nil
+        mpsOutputWidth = 0
+        mpsOutputHeight = 0
+        mpsLastSourceTexture = nil
+    }
+
+    /// Runs or reuses Apple's MPSImageLanczosScale in 16-bit linear float when downscaling.
+    private func resolveMPSDownscaleTexture(
+        for sourceTexture: MTLTexture,
+        commandBuffer: MTLCommandBuffer
+    ) -> (texture: MTLTexture, effectiveScale: CGFloat)? {
+        guard downscaleFilter == .lanczosMPS, scale < 0.999 else {
+            return nil
+        }
+
+        let inW = sourceTexture.width
+        let inH = sourceTexture.height
+        guard inW > 0, inH > 0 else { return nil }
+
+        let outW = Int((CGFloat(inW) * scale).rounded())
+        let outH = Int((CGFloat(inH) * scale).rounded())
+        let maxDim = min(8192, max(4096, Int(max(metalLayer.drawableSize.width, metalLayer.drawableSize.height))))
+
+        guard outW >= 16, outH >= 16, outW < inW, outH < inH, outW <= maxDim, outH <= maxDim else {
+            return nil
+        }
+
+        if mpsOutputTexture == nil || mpsOutputWidth != outW || mpsOutputHeight != outH {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba16Float,
+                width: outW,
+                height: outH,
+                mipmapped: false
+            )
+            desc.usage = [.shaderRead, .shaderWrite]
+            desc.storageMode = .private
+
+            guard let destTex = device.makeTexture(descriptor: desc) else {
+                return nil
+            }
+            mpsOutputTexture = destTex
+            mpsOutputWidth = outW
+            mpsOutputHeight = outH
+            mpsLastSourceTexture = nil
+        }
+
+        guard let destTex = mpsOutputTexture else { return nil }
+
+        let sourceID = ObjectIdentifier(sourceTexture)
+        if mpsLastSourceTexture != sourceID {
+            mpsLanczosScaler.encode(
+                commandBuffer: commandBuffer,
+                sourceTexture: sourceTexture,
+                destinationTexture: destTex
+            )
+            mpsLastSourceTexture = sourceID
+        }
+
+        let effectiveScale = scale * (CGFloat(inW) / CGFloat(outW))
+        return (destTex, effectiveScale)
     }
 
     private func invalidateMetalFXCache() {
@@ -525,13 +625,44 @@ public final class MetalImageView: NSView {
         }
     }
 
-    // MARK: - Zoom & Pan Controls
+    // MARK: - Zoom, Pan & Rotation Controls
+
+    public var orientedImageSize: CGSize {
+        if rotationQuarterTurns % 2 == 1 {
+            return CGSize(width: imageSize.height, height: imageSize.width)
+        }
+        return imageSize
+    }
+
+    public func rotate(quarterTurnsDelta: Int) {
+        guard imageSize.width > 0, imageSize.height > 0 else { return }
+        rotationQuarterTurns = (rotationQuarterTurns + quarterTurnsDelta % 4 + 4) % 4
+        if !isAtCustomZoom {
+            applyDefaultFit(render: true)
+        } else {
+            clampPan()
+            renderNow()
+        }
+    }
+
+    public func toggleFlipHorizontal() {
+        guard imageSize.width > 0, imageSize.height > 0 else { return }
+        isFlippedHorizontal.toggle()
+        renderNow()
+    }
+
+    public func toggleFlipVertical() {
+        guard imageSize.width > 0, imageSize.height > 0 else { return }
+        isFlippedVertical.toggle()
+        renderNow()
+    }
 
     public var fitScale: CGFloat {
-        guard imageSize.width > 0, imageSize.height > 0 else { return 1.0 }
+        let oriented = orientedImageSize
+        guard oriented.width > 0, oriented.height > 0 else { return 1.0 }
         let vw = max(1, metalLayer.drawableSize.width)
         let vh = max(1, metalLayer.drawableSize.height)
-        return min(vw / imageSize.width, vh / imageSize.height)
+        return min(vw / oriented.width, vh / oriented.height)
     }
 
     public var defaultScale: CGFloat {
@@ -610,8 +741,9 @@ public final class MetalImageView: NSView {
     private func clampPan() {
         let vw = metalLayer.drawableSize.width
         let vh = metalLayer.drawableSize.height
-        let scaledW = imageSize.width * scale
-        let scaledH = imageSize.height * scale
+        let oriented = orientedImageSize
+        let scaledW = oriented.width * scale
+        let scaledH = oriented.height * scale
 
         if scaledW <= vw {
             panOffset.x = 0
@@ -746,7 +878,18 @@ public final class MetalImageView: NSView {
 
         if currentFrameIndex < frameTextures.count {
             let sourceTex = frameTextures[currentFrameIndex]
-            if upscaleFilter == .neuralEngine && scale > 1.01 {
+            if isComparingBaseline {
+                // Baseline A/B compare: Hardware Mipmaps for downscale, Lanczos-3 for upscale
+                drawTexture = sourceTex
+                drawImageSize = imageSize
+                drawScale = scale
+                drawFilterMode = 0
+            } else if scale < 0.999, let mps = resolveMPSDownscaleTexture(for: sourceTex, commandBuffer: cmdBuf) {
+                drawTexture = mps.texture
+                drawImageSize = CGSize(width: mps.texture.width, height: mps.texture.height)
+                drawScale = mps.effectiveScale
+                drawFilterMode = 0
+            } else if upscaleFilter == .neuralEngine && scale > 1.01 {
                 if let nTex = neuralTexture {
                     drawTexture = sourceTex
                     blendNeuralTexture = nTex
@@ -788,6 +931,8 @@ public final class MetalImageView: NSView {
                 filterMode: drawFilterMode,
                 neuralBlend: drawNeuralBlend,
                 neuralScaleFactor: drawNeuralScale,
+                rotationQuarterTurns: Int32(rotationQuarterTurns),
+                flipMask: (isFlippedHorizontal ? 1 : 0) | (isFlippedVertical ? 2 : 0),
                 backgroundColor: SIMD4<Float>(0.015, 0.015, 0.018, 1.0)
             )
 
@@ -818,6 +963,8 @@ public final class MetalImageView: NSView {
         int filterMode; // 0 = Lanczos-3, 1 = Catmull-Rom Bicubic, 2 = Bilinear
         float neuralBlend;
         float neuralScaleFactor;
+        int rotationQuarterTurns; // 0, 1 (90 CW), 2 (180), 3 (270 CW)
+        int flipMask; // bit 0 = horizontal (mirror), bit 1 = vertical
         float4 backgroundColor;
     };
 
@@ -896,7 +1043,21 @@ public final class MetalImageView: NSView {
         constant Uniforms& u [[buffer(0)]]
     ) {
         float2 centered = in.position.xy - u.viewportSize * 0.5 - u.panOffset;
-        float2 imgPx = centered / u.scale + u.imageSize * 0.5;
+        if ((u.flipMask & 1) != 0) {
+            centered.x = -centered.x;
+        }
+        if ((u.flipMask & 2) != 0) {
+            centered.y = -centered.y;
+        }
+        float2 rotCentered = centered;
+        if (u.rotationQuarterTurns == 1) {
+            rotCentered = float2(centered.y, -centered.x);
+        } else if (u.rotationQuarterTurns == 2) {
+            rotCentered = float2(-centered.x, -centered.y);
+        } else if (u.rotationQuarterTurns == 3) {
+            rotCentered = float2(-centered.y, centered.x);
+        }
+        float2 imgPx = rotCentered / u.scale + u.imageSize * 0.5;
 
         if (imgPx.x < 0.0 || imgPx.y < 0.0 || imgPx.x >= u.imageSize.x || imgPx.y >= u.imageSize.y) {
             return u.backgroundColor;
@@ -973,7 +1134,8 @@ public final class MetalImageView: NSView {
             }
         }
 
-        // Composite premultiplied RGBA over dark backdrop
+        // Clamp Lanczos/MPS ringing overshoot and composite premultiplied RGBA over dark backdrop
+        sampled = clamp(sampled, 0.0, 1.0);
         float3 rgb = sampled.rgb + u.backgroundColor.rgb * (1.0 - sampled.a);
         return float4(rgb, 1.0);
     }

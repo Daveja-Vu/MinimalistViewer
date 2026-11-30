@@ -133,6 +133,30 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         viewerController?.undoLastDelete()
     }
 
+    @objc public func copyImageMenu(_ sender: Any?) {
+        viewerController?.copyCurrentImageToClipboard()
+    }
+
+    @objc public func revealInFinderMenu(_ sender: Any?) {
+        viewerController?.revealCurrentImageInFinder()
+    }
+
+    @objc public func rotateCWMenu(_ sender: Any?) {
+        viewerController?.rotateImage(quarterTurnsDelta: 1)
+    }
+
+    @objc public func rotateCCWMenu(_ sender: Any?) {
+        viewerController?.rotateImage(quarterTurnsDelta: -1)
+    }
+
+    @objc public func flipHorizontalMenu(_ sender: Any?) {
+        viewerController?.toggleFlipHorizontal()
+    }
+
+    @objc public func flipVerticalMenu(_ sender: Any?) {
+        viewerController?.toggleFlipVertical()
+    }
+
     // MARK: - Menu Bar
 
     private func setupMainMenu() {
@@ -157,6 +181,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         fileMenuItem.submenu = fileMenu
 
         fileMenu.addItem(withTitle: "Open…", action: #selector(openDocument(_:)), keyEquivalent: "o")
+        fileMenu.addItem(withTitle: "Reveal in Finder", action: #selector(revealInFinderMenu(_:)), keyEquivalent: "r")
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Move to Trash", action: #selector(deleteImageMenu(_:)), keyEquivalent: "\u{08}")
         fileMenu.addItem(.separator())
@@ -169,6 +194,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenuItem.submenu = editMenu
 
         editMenu.addItem(withTitle: "Undo Delete", action: #selector(undoDeleteMenu(_:)), keyEquivalent: "z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Copy Image", action: #selector(copyImageMenu(_:)), keyEquivalent: "c")
 
         // View menu
         let viewMenuItem = NSMenuItem()
@@ -177,6 +204,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMenuItem.submenu = viewMenu
 
         viewMenu.addItem(withTitle: "Toggle Full Screen", action: #selector(toggleFullScreenMenu(_:)), keyEquivalent: "f")
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(withTitle: "Rotate 90° Clockwise", action: #selector(rotateCWMenu(_:)), keyEquivalent: "")
+        viewMenu.addItem(withTitle: "Rotate 90° Counterclockwise", action: #selector(rotateCCWMenu(_:)), keyEquivalent: "")
+        viewMenu.addItem(withTitle: "Flip Horizontal (Mirror)", action: #selector(flipHorizontalMenu(_:)), keyEquivalent: "")
+        viewMenu.addItem(withTitle: "Flip Vertical", action: #selector(flipVerticalMenu(_:)), keyEquivalent: "")
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Next Image", action: #selector(nextImageMenu(_:)), keyEquivalent: "")
         viewMenu.addItem(withTitle: "Previous Image", action: #selector(previousImageMenu(_:)), keyEquivalent: "")

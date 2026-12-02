@@ -69,6 +69,69 @@ public enum DownscaleFilter: Int, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum CanvasBackground: String, CaseIterable, Identifiable, Sendable {
+    case black = "black"
+    case charcoal = "charcoal"
+    case neutralGray = "neutralGray"
+    case blurred = "blurred"
+
+    public var id: String { rawValue }
+
+    public var shortName: String {
+        switch self {
+        case .black: return "Black"
+        case .charcoal: return "Charcoal"
+        case .neutralGray: return "Gray"
+        case .blurred: return "Blurred"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .black: return "Black"
+        case .charcoal: return "Dark Charcoal"
+        case .neutralGray: return "Neutral Gray"
+        case .blurred: return "Ambient Blurred"
+        }
+    }
+
+    /// Linear-light RGB values for Metal (matching sRGB #040405, #1C1C1E, #3A3A3C).
+    public var linearRGB: SIMD3<Float> {
+        switch self {
+        case .black: return SIMD3<Float>(0.0012, 0.0012, 0.0015)
+        case .charcoal: return SIMD3<Float>(0.0116, 0.0116, 0.0130)
+        case .neutralGray: return SIMD3<Float>(0.0423, 0.0423, 0.0452)
+        case .blurred: return SIMD3<Float>(0.006, 0.006, 0.008)
+        }
+    }
+}
+
+public enum FolderSortField: String, CaseIterable, Identifiable, Sendable {
+    case name = "name"
+    case dateModified = "dateModified"
+    case dateCreated = "dateCreated"
+    case fileSize = "fileSize"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .name: return "Name"
+        case .dateModified: return "Date Modified"
+        case .dateCreated: return "Date Created"
+        case .fileSize: return "File Size"
+        }
+    }
+
+    public func directionLabel(ascending: Bool) -> String {
+        switch self {
+        case .name: return ascending ? "A → Z" : "Z → A"
+        case .dateModified, .dateCreated: return ascending ? "Oldest First" : "Newest First"
+        case .fileSize: return ascending ? "Smallest First" : "Largest First"
+        }
+    }
+}
+
 public enum NeuralModelPreset: String, CaseIterable, Identifiable, Sendable {
     case natural2x = "natural2x"
     case fastX4v3 = "fast"
@@ -132,6 +195,14 @@ public final class AppSettings {
         didSet { defaults.set(downscaleFilter.rawValue, forKey: Keys.downscaleFilter) }
     }
 
+    public var enableHDR: Bool {
+        didSet { defaults.set(enableHDR, forKey: Keys.enableHDR) }
+    }
+
+    public var canvasBackground: CanvasBackground {
+        didSet { defaults.set(canvasBackground.rawValue, forKey: Keys.canvasBackground) }
+    }
+
     public var scrollZoomSensitivity: Double {
         didSet { defaults.set(scrollZoomSensitivity, forKey: Keys.scrollZoomSensitivity) }
     }
@@ -142,6 +213,26 @@ public final class AppSettings {
 
     public var loopFolderNavigation: Bool {
         didSet { defaults.set(loopFolderNavigation, forKey: Keys.loopFolderNavigation) }
+    }
+
+    public var folderSortField: FolderSortField {
+        didSet { defaults.set(folderSortField.rawValue, forKey: Keys.folderSortField) }
+    }
+
+    public var folderSortAscending: Bool {
+        didSet { defaults.set(folderSortAscending, forKey: Keys.folderSortAscending) }
+    }
+
+    public var shuffleFolderOrder: Bool {
+        didSet { defaults.set(shuffleFolderOrder, forKey: Keys.shuffleFolderOrder) }
+    }
+
+    public var slideshowInterval: Double {
+        didSet { defaults.set(slideshowInterval, forKey: Keys.slideshowInterval) }
+    }
+
+    public var keepAwakeDuringSlideshow: Bool {
+        didSet { defaults.set(keepAwakeDuringSlideshow, forKey: Keys.keepAwakeDuringSlideshow) }
     }
 
     public var showHUDOnHover: Bool {
@@ -173,9 +264,16 @@ public final class AppSettings {
         static let upscaleSmallImages = "upscaleSmallImages"
         static let upscaleFilter = "upscaleFilter"
         static let downscaleFilter = "downscaleFilter"
+        static let enableHDR = "enableHDR"
+        static let canvasBackground = "canvasBackground"
         static let scrollZoomSensitivity = "scrollZoomSensitivity"
         static let invertScrollZoom = "invertScrollZoom"
         static let loopFolderNavigation = "loopFolderNavigation"
+        static let folderSortField = "folderSortField"
+        static let folderSortAscending = "folderSortAscending"
+        static let shuffleFolderOrder = "shuffleFolderOrder"
+        static let slideshowInterval = "slideshowInterval"
+        static let keepAwakeDuringSlideshow = "keepAwakeDuringSlideshow"
         static let showHUDOnHover = "showHUDOnHover"
         static let escQuitsApp = "escQuitsApp"
         static let confirmBeforeDelete = "confirmBeforeDelete"
@@ -190,9 +288,16 @@ public final class AppSettings {
             Keys.upscaleSmallImages: true,
             Keys.upscaleFilter: UpscaleFilter.lanczos3.rawValue,
             Keys.downscaleFilter: DownscaleFilter.lanczosMPS.rawValue,
+            Keys.enableHDR: true,
+            Keys.canvasBackground: CanvasBackground.black.rawValue,
             Keys.scrollZoomSensitivity: 1.0,
             Keys.invertScrollZoom: false,
             Keys.loopFolderNavigation: true,
+            Keys.folderSortField: FolderSortField.name.rawValue,
+            Keys.folderSortAscending: true,
+            Keys.shuffleFolderOrder: false,
+            Keys.slideshowInterval: 5.0,
+            Keys.keepAwakeDuringSlideshow: true,
             Keys.showHUDOnHover: true,
             Keys.escQuitsApp: true,
             Keys.confirmBeforeDelete: true,
@@ -205,9 +310,16 @@ public final class AppSettings {
         self.upscaleSmallImages = defaults.bool(forKey: Keys.upscaleSmallImages)
         self.upscaleFilter = UpscaleFilter(rawValue: defaults.integer(forKey: Keys.upscaleFilter)) ?? .lanczos3
         self.downscaleFilter = DownscaleFilter(rawValue: defaults.integer(forKey: Keys.downscaleFilter)) ?? .lanczosMPS
+        self.enableHDR = defaults.bool(forKey: Keys.enableHDR)
+        self.canvasBackground = CanvasBackground(rawValue: defaults.string(forKey: Keys.canvasBackground) ?? "") ?? .black
         self.scrollZoomSensitivity = defaults.double(forKey: Keys.scrollZoomSensitivity)
         self.invertScrollZoom = defaults.bool(forKey: Keys.invertScrollZoom)
         self.loopFolderNavigation = defaults.bool(forKey: Keys.loopFolderNavigation)
+        self.folderSortField = FolderSortField(rawValue: defaults.string(forKey: Keys.folderSortField) ?? "") ?? .name
+        self.folderSortAscending = defaults.bool(forKey: Keys.folderSortAscending)
+        self.shuffleFolderOrder = defaults.bool(forKey: Keys.shuffleFolderOrder)
+        self.slideshowInterval = max(1.0, defaults.double(forKey: Keys.slideshowInterval))
+        self.keepAwakeDuringSlideshow = defaults.bool(forKey: Keys.keepAwakeDuringSlideshow)
         self.showHUDOnHover = defaults.bool(forKey: Keys.showHUDOnHover)
         self.escQuitsApp = defaults.bool(forKey: Keys.escQuitsApp)
         self.confirmBeforeDelete = defaults.bool(forKey: Keys.confirmBeforeDelete)

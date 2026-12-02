@@ -7,10 +7,12 @@ public final class ViewerHUDState {
     public var fileName: String = ""
     public var resolutionText: String = ""
     public var formatName: String = ""
+    public var isHDR: Bool = false
     public var zoomPercent: Int = 100
     public var currentIndex: Int = 0
     public var totalCount: Int = 0
     public var isFullScreen: Bool = false
+    public var isSlideshowPlaying: Bool = false
     public var isVisible: Bool = false
     public var isLoadingSlow: Bool = false
     public var errorMessage: String? = nil
@@ -28,6 +30,7 @@ public struct FloatingHUDPillView: View {
 
     let onPrevious: () -> Void
     let onNext: () -> Void
+    let onToggleSlideshow: () -> Void
     let onToggleActualSize: () -> Void
     let onToggleFullScreen: () -> Void
     let onOpenSettings: () -> Void
@@ -42,6 +45,12 @@ public struct FloatingHUDPillView: View {
                         .foregroundStyle(.secondary)
                         .frame(minWidth: 36)
                     HUDIconButton(systemName: "chevron.right", help: "Next (→ / Space)", action: onNext)
+                    HUDIconButton(
+                        systemName: state.isSlideshowPlaying ? "pause.fill" : "play.fill",
+                        isActive: state.isSlideshowPlaying,
+                        help: state.isSlideshowPlaying ? "Pause Slideshow (P)" : "Start Slideshow (P)",
+                        action: onToggleSlideshow
+                    )
                 }
 
                 Divider()
@@ -55,9 +64,22 @@ public struct FloatingHUDPillView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: 260, alignment: .leading)
-                Text("\(state.resolutionText) • \(state.formatName)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text("\(state.resolutionText) • \(state.formatName)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if state.isHDR {
+                        Text("HDR")
+                            .font(.system(size: 9, weight: .bold, design: .rounded))
+                            .foregroundStyle(settings.enableHDR ? Color.orange : Color.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule()
+                                    .fill((settings.enableHDR ? Color.orange : Color.secondary).opacity(0.18))
+                            )
+                    }
+                }
             }
 
             Divider()
@@ -78,12 +100,65 @@ public struct FloatingHUDPillView: View {
             .buttonStyle(.plain)
             .help("Toggle Actual Size 1:1 (Click or 1)")
 
-            HUDIconButton(
-                systemName: "arrow.up.left.and.arrow.down.right",
-                isActive: settings.upscaleSmallImages,
-                help: settings.upscaleSmallImages ? "Upscale Small Images: On (U)" : "Upscale Small Images: Off (U)"
-            ) {
-                settings.upscaleSmallImages.toggle()
+            if state.totalCount > 1 {
+                Menu {
+                    Button {
+                        settings.shuffleFolderOrder.toggle()
+                    } label: {
+                        if settings.shuffleFolderOrder {
+                            Label("Shuffle (Random)", systemImage: "checkmark")
+                        } else {
+                            Text("Shuffle (Random)")
+                        }
+                    }
+                    Divider()
+                    ForEach(FolderSortField.allCases) { field in
+                        Button {
+                            settings.shuffleFolderOrder = false
+                            settings.folderSortField = field
+                        } label: {
+                            if !settings.shuffleFolderOrder && settings.folderSortField == field {
+                                Label(field.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(field.displayName)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        settings.shuffleFolderOrder = false
+                        settings.folderSortAscending = true
+                    } label: {
+                        if !settings.shuffleFolderOrder && settings.folderSortAscending {
+                            Label(settings.folderSortField.directionLabel(ascending: true), systemImage: "checkmark")
+                        } else {
+                            Text(settings.folderSortField.directionLabel(ascending: true))
+                        }
+                    }
+                    Button {
+                        settings.shuffleFolderOrder = false
+                        settings.folderSortAscending = false
+                    } label: {
+                        if !settings.shuffleFolderOrder && !settings.folderSortAscending {
+                            Label(settings.folderSortField.directionLabel(ascending: false), systemImage: "checkmark")
+                        } else {
+                            Text(settings.folderSortField.directionLabel(ascending: false))
+                        }
+                    }
+                } label: {
+                    let isCustomSort = settings.shuffleFolderOrder || settings.folderSortField != .name || !settings.folderSortAscending
+                    Image(systemName: settings.shuffleFolderOrder ? "shuffle" : "arrow.up.arrow.down")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(isCustomSort ? Color.accentColor : Color.primary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(settings.shuffleFolderOrder
+                      ? "Shuffle: On (X)"
+                      : "Sort Folder: \(settings.folderSortField.displayName) (\(settings.folderSortField.directionLabel(ascending: settings.folderSortAscending)))")
             }
 
             HUDIconButton(

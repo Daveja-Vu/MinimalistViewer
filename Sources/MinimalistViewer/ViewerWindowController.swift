@@ -50,12 +50,18 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
     private var slowLoadingTimer: Task<Void, Never>?
     private var hudHideTask: Task<Void, Never>?
     private var toastHideTask: Task<Void, Never>?
+    private var slideshowTask: Task<Void, Never>?
+    private var slideshowWakeActivity: NSObjectProtocol?
     private var hudPinnedVisible: Bool = false
 
     private var isInstantFullScreen: Bool = false
     private var savedWindowedFrame: NSRect?
     private var lastObservedNeuralPreset: NeuralModelPreset = AppSettings.shared.neuralModelPreset
     private var lastObservedInstalledPresets: Set<NeuralModelPreset> = CoreMLModelManager.shared.installedPresets
+    private var lastObservedSortField: FolderSortField = AppSettings.shared.folderSortField
+    private var lastObservedSortAscending: Bool = AppSettings.shared.folderSortAscending
+    private var lastObservedShuffle: Bool = AppSettings.shared.shuffleFolderOrder
+    private var lastObservedSlideshowInterval: Double = AppSettings.shared.slideshowInterval
 
     public var onOpenFileRequested: (() -> Void)?
     public var onOpenSettingsRequested: (() -> Void)?
@@ -81,6 +87,8 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         metal.upscaleSmallImages = settings.upscaleSmallImages
         metal.upscaleFilter = settings.upscaleFilter
         metal.downscaleFilter = settings.downscaleFilter
+        metal.enableHDR = settings.enableHDR
+        metal.canvasBackground = settings.canvasBackground
         metal.neuralStrength = Float(settings.neuralStrength)
         self.metalView = metal
 
@@ -90,6 +98,7 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
             settings: settings,
             onPrevious: {},
             onNext: {},
+            onToggleSlideshow: {},
             onToggleActualSize: {},
             onToggleFullScreen: {},
             onOpenSettings: {}
@@ -147,6 +156,7 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
             settings: settings,
             onPrevious: { [weak self] in self?.showPreviousImage() },
             onNext: { [weak self] in self?.showNextImage() },
+            onToggleSlideshow: { [weak self] in self?.toggleSlideshow() },
             onToggleActualSize: { [weak self] in
                 guard let self else { return }
                 let center = NSPoint(x: self.metalView.bounds.midX, y: self.metalView.bounds.midY)
@@ -165,6 +175,10 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         // Wire Metal view callbacks
         metalView.onZoomChanged = { [weak self] scale in
             self?.hudState.zoomPercent = max(1, Int((scale * 100.0).rounded()))
+        }
+        metalView.onUserZoomInteraction = { [weak self] in
+            guard let self, self.hudState.isSlideshowPlaying else { return }
+            self.stopSlideshow(showToast: true)
         }
         metalView.onFileDropped = { [weak self] url in
             self?.open(url: url, launchMode: false)
@@ -195,6 +209,12 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
             _ = settings.upscaleSmallImages
             _ = settings.upscaleFilter
             _ = settings.downscaleFilter
+            _ = settings.enableHDR
+            _ = settings.canvasBackground
+            _ = settings.folderSortField
+            _ = settings.folderSortAscending
+            _ = settings.shuffleFolderOrder
+            _ = settings.slideshowInterval
             _ = settings.neuralModelPreset
             _ = settings.neuralStrength
             _ = CoreMLModelManager.shared.installedPresets
@@ -203,15 +223,32 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
                 guard let self else { return }
                 let presetChanged = self.lastObservedNeuralPreset != self.settings.neuralModelPreset
                 let installedChanged = self.lastObservedInstalledPresets != CoreMLModelManager.shared.installedPresets
+                let sortChanged = (self.lastObservedSortField != self.settings.folderSortField) ||
+                                  (self.lastObservedSortAscending != self.settings.folderSortAscending) ||
+                                  (self.lastObservedShuffle != self.settings.shuffleFolderOrder)
+                let intervalChanged = self.lastObservedSlideshowInterval != self.settings.slideshowInterval
+
                 self.lastObservedNeuralPreset = self.settings.neuralModelPreset
                 self.lastObservedInstalledPresets = CoreMLModelManager.shared.installedPresets
+                self.lastObservedSortField = self.settings.folderSortField
+                self.lastObservedSortAscending = self.settings.folderSortAscending
+                self.lastObservedShuffle = self.settings.shuffleFolderOrder
+                self.lastObservedSlideshowInterval = self.settings.slideshowInterval
 
                 self.metalView.upscaleSmallImages = self.settings.upscaleSmallImages
                 self.metalView.upscaleFilter = self.settings.upscaleFilter
                 self.metalView.downscaleFilter = self.settings.downscaleFilter
+                self.metalView.enableHDR = self.settings.enableHDR
+                self.metalView.canvasBackground = self.settings.canvasBackground
                 self.metalView.neuralStrength = Float(self.settings.neuralStrength)
                 if (presetChanged || installedChanged) && self.settings.upscaleFilter == .neuralEngine && CoreMLModelManager.shared.activeModelURL != nil {
                     self.metalView.refreshNeuralUpscaleIfNeeded()
+                }
+                if sortChanged {
+                    self.resortCurrentFolder(showNotification: true)
+                }
+                if intervalChanged && self.hudState.isSlideshowPlaying {
+                    self.scheduleSlideshowTick()
                 }
                 self.observeSettings()
             }
@@ -236,16 +273,49 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         loadImage(at: standardized)
 
         // Enumerate sibling images asynchronously so opening is never blocked
+        refreshFolderList(anchorURL: standardized, showNotification: false)
+    }
+
+    private func resortCurrentFolder(showNotification: Bool) {
+        guard let anchor = currentImageURL else { return }
+        refreshFolderList(anchorURL: anchor, showNotification: showNotification)
+    }
+
+    private func refreshFolderList(anchorURL: URL, showNotification: Bool) {
+        let sortField = settings.folderSortField
+        let ascending = settings.folderSortAscending
+        let shuffle = settings.shuffleFolderOrder
         folderListTask?.cancel()
         folderListTask = Task { [weak self] in
-            let result = await ImageLoader.listSiblingImages(for: standardized)
+            let result = await ImageLoader.listSiblingImages(
+                for: anchorURL,
+                sortBy: shuffle ? .name : sortField,
+                ascending: ascending
+            )
             guard let self, !Task.isCancelled else { return }
-            self.folderURLs = result.urls
-            self.currentIndex = result.currentIndex
+
+            if shuffle && result.urls.count > 1 {
+                // Deck-style Fisher-Yates shuffle keeping the currently displayed image at index 0
+                var remaining = result.urls.filter { $0 != anchorURL }
+                remaining.shuffle()
+                self.folderURLs = [anchorURL] + remaining
+                self.currentIndex = 0
+            } else {
+                self.folderURLs = result.urls
+                self.currentIndex = result.currentIndex
+            }
+
             self.isLocalVolume = result.isLocal
-            self.hudState.currentIndex = result.currentIndex
-            self.hudState.totalCount = result.urls.count
+            self.hudState.currentIndex = self.currentIndex
+            self.hudState.totalCount = self.folderURLs.count
             self.triggerPrefetch()
+            if showNotification && self.folderURLs.count > 1 {
+                if shuffle {
+                    self.showToast("Shuffle: On (Random Order)")
+                } else {
+                    self.showToast("Sort: \(sortField.displayName) (\(sortField.directionLabel(ascending: ascending)))")
+                }
+            }
         }
     }
 
@@ -276,6 +346,7 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
                 self.hudState.fileName = loaded.url.lastPathComponent
                 self.hudState.resolutionText = "\(loaded.width)×\(loaded.height)"
                 self.hudState.formatName = loaded.formatName
+                self.hudState.isHDR = loaded.isHDR
                 self.metalView.display(image: loaded)
                 self.triggerPrefetch()
             } catch is CancellationError {
@@ -289,17 +360,33 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
-    public func showNextImage() {
-        guard folderURLs.count > 1 else { return }
+    public func showNextImage(fromSlideshow: Bool = false) {
+        guard folderURLs.count > 1 else {
+            if fromSlideshow { stopSlideshow(showToast: false) }
+            return
+        }
         if currentIndex + 1 < folderURLs.count {
             currentIndex += 1
         } else if settings.loopFolderNavigation {
-            currentIndex = 0
+            if settings.shuffleFolderOrder {
+                // Re-shuffle deck for the next round without immediately repeating the current image
+                let current = folderURLs[currentIndex]
+                var rest = folderURLs.filter { $0 != current }
+                rest.shuffle()
+                folderURLs = rest + [current]
+                currentIndex = 0
+            } else {
+                currentIndex = 0
+            }
         } else {
+            if fromSlideshow { stopSlideshow(showToast: true) }
             return
         }
         hudState.currentIndex = currentIndex
         loadImage(at: folderURLs[currentIndex])
+        if !fromSlideshow && hudState.isSlideshowPlaying {
+            scheduleSlideshowTick()
+        }
     }
 
     public func showPreviousImage() {
@@ -313,6 +400,9 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         }
         hudState.currentIndex = currentIndex
         loadImage(at: folderURLs[currentIndex])
+        if hudState.isSlideshowPlaying {
+            scheduleSlideshowTick()
+        }
     }
 
     public func showFirstImage() {
@@ -320,6 +410,9 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         currentIndex = 0
         hudState.currentIndex = currentIndex
         loadImage(at: folderURLs[currentIndex])
+        if hudState.isSlideshowPlaying {
+            scheduleSlideshowTick()
+        }
     }
 
     public func showLastImage() {
@@ -329,6 +422,70 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         currentIndex = lastIdx
         hudState.currentIndex = currentIndex
         loadImage(at: folderURLs[currentIndex])
+        if hudState.isSlideshowPlaying {
+            scheduleSlideshowTick()
+        }
+    }
+
+    // MARK: - Slideshow & Shuffle
+
+    public var isSlideshowPlaying: Bool { hudState.isSlideshowPlaying }
+
+    public func toggleSlideshow() {
+        if hudState.isSlideshowPlaying {
+            stopSlideshow(showToast: true)
+        } else {
+            startSlideshow()
+        }
+    }
+
+    public func startSlideshow() {
+        guard folderURLs.count > 1 else {
+            showToast("Need at least 2 images in folder for slideshow")
+            return
+        }
+        hudState.isSlideshowPlaying = true
+        hudState.isVisible = false
+        if settings.keepAwakeDuringSlideshow && slideshowWakeActivity == nil {
+            slideshowWakeActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleDisplaySleepDisabled, .userInitiatedAllowingIdleSystemSleep],
+                reason: "MinimalistViewer Slideshow"
+            )
+        }
+        let secs = Int(settings.slideshowInterval.rounded())
+        showToast("Slideshow Started (\(secs)s)")
+        scheduleSlideshowTick()
+    }
+
+    public func stopSlideshow(showToast shouldToast: Bool) {
+        slideshowTask?.cancel()
+        slideshowTask = nil
+        if let activity = slideshowWakeActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            slideshowWakeActivity = nil
+        }
+        let wasPlaying = hudState.isSlideshowPlaying
+        hudState.isSlideshowPlaying = false
+        if shouldToast && wasPlaying {
+            showToast("Slideshow Paused")
+        }
+    }
+
+    private func scheduleSlideshowTick() {
+        slideshowTask?.cancel()
+        guard hudState.isSlideshowPlaying else { return }
+        let interval = max(1.0, settings.slideshowInterval)
+        slideshowTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval))
+                guard let self, !Task.isCancelled, self.hudState.isSlideshowPlaying else { return }
+                self.showNextImage(fromSlideshow: true)
+            }
+        }
+    }
+
+    public func toggleShuffle() {
+        settings.shuffleFolderOrder.toggle()
     }
 
     private func triggerPrefetch() {
@@ -604,6 +761,10 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
             showFirstImage()
         case .lastImage:
             showLastImage()
+        case .toggleSlideshow:
+            toggleSlideshow()
+        case .toggleShuffle:
+            toggleShuffle()
         case .deleteImage, .deleteImageAlt:
             deleteCurrentImage()
         case .toggleFullScreen:
@@ -630,6 +791,8 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
             toggleBaselineCompare()
         case .cycleScalingFilter:
             cycleScalingFilter()
+        case .cycleBackground:
+            cycleCanvasBackground()
         case .toggleHUD:
             hudPinnedVisible.toggle()
             hudState.isVisible = hudPinnedVisible
@@ -698,6 +861,102 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
+    public func saveProcessedImage() {
+        guard let sourceURL = currentImageURL, hudState.hasImage else { return }
+        if hudState.isSlideshowPlaying {
+            stopSlideshow(showToast: false)
+        }
+
+        let state = ExportPanelState(
+            orientedBaseSize: metalView.orientedImageSize,
+            currentViewScale: metalView.scale,
+            nativeNeuralScale: metalView.activeNeuralScaleFactor
+        )
+
+        let panel = NSSavePanel()
+        panel.title = "Save Processed Image"
+        panel.message = "Saves a new copy using your active upscaler/downscaler, rotation, and flip without modifying the original."
+        panel.directoryURL = sourceURL.deletingLastPathComponent()
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [state.format.utType]
+
+        let stem = sourceURL.deletingPathExtension().lastPathComponent
+        let suffix = exportFilenameSuffix()
+        panel.nameFieldStringValue = "\(stem)_\(suffix).\(state.format.fileExtension)"
+
+        state.onFormatChanged = { [weak panel] newFormat in
+            guard let panel else { return }
+            panel.allowedContentTypes = [newFormat.utType]
+            let currentName = panel.nameFieldStringValue
+            let base = URL(fileURLWithPath: currentName).deletingPathExtension().lastPathComponent
+            panel.nameFieldStringValue = "\(base).\(newFormat.fileExtension)"
+        }
+
+        let accessory = NSHostingView(rootView: ExportAccessoryView(state: state))
+        accessory.setFrameSize(accessory.fittingSize)
+        panel.accessoryView = accessory
+
+        guard panel.runModal() == .OK, let destURL = panel.url else {
+            return
+        }
+
+        // Extra safeguard against overwriting the original source file
+        if destURL.standardizedFileURL == sourceURL.standardizedFileURL {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Overwrite Original Image?"
+            alert.informativeText = "“\(destURL.lastPathComponent)” is the original file. Are you sure you want to replace it?"
+            alert.addButton(withTitle: "Overwrite")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() != .alertFirstButtonReturn {
+                return
+            }
+        }
+
+        let targetScale = state.selectedScale
+        let format = state.format
+
+        guard let cgImage = metalView.renderProcessedCGImage(targetScale: targetScale) else {
+            showToast("Export failed: could not render image", isWarning: true)
+            return
+        }
+
+        let outW = cgImage.width
+        let outH = cgImage.height
+
+        Task { [weak self] in
+            do {
+                try await ImageExporter.write(cgImage: cgImage, to: destURL, format: format)
+                guard let self else { return }
+                self.showToast("Saved \(destURL.lastPathComponent) (\(outW)×\(outH))")
+            } catch {
+                guard let self else { return }
+                self.showToast("Save failed: \(error.localizedDescription)", isWarning: true)
+            }
+        }
+    }
+
+    private func exportFilenameSuffix() -> String {
+        if metalView.isComparingBaseline {
+            return metalView.scale < 0.999 ? "Mipmaps" : "Lanczos3"
+        }
+        if metalView.scale < 0.999 {
+            return settings.downscaleFilter == .lanczosMPS ? "MPS-Lanczos" : "Mipmaps"
+        }
+        switch settings.upscaleFilter {
+        case .lanczos3: return "Lanczos3"
+        case .bicubic: return "Bicubic"
+        case .bilinear: return "Bilinear"
+        case .metalFX: return "MetalFX"
+        case .neuralEngine:
+            let preset = settings.neuralModelPreset
+            let tag = (preset == .custom)
+                ? CoreMLModelManager.shared.customModelName.replacingOccurrences(of: " ", with: "-")
+                : preset.shortName.replacingOccurrences(of: " ", with: "-")
+            return "Neural-\(tag)"
+        }
+    }
+
     private var activeUpscalerDisplayLabel: String {
         if settings.upscaleFilter == .neuralEngine {
             let preset = settings.neuralModelPreset
@@ -750,6 +1009,14 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
+    private func cycleCanvasBackground() {
+        let all = CanvasBackground.allCases
+        if let idx = all.firstIndex(of: settings.canvasBackground) {
+            settings.canvasBackground = all[(idx + 1) % all.count]
+        }
+        showToast("Background: \(settings.canvasBackground.displayName)")
+    }
+
     // MARK: - Auto-Hiding HUD
 
     private func handleMouseMoved(at point: NSPoint) {
@@ -780,6 +1047,7 @@ public final class ViewerWindowController: NSWindowController, NSWindowDelegate 
     // MARK: - Helpers
 
     public func windowWillClose(_ notification: Notification) {
+        stopSlideshow(showToast: false)
         NSApp.presentationOptions = []
     }
 

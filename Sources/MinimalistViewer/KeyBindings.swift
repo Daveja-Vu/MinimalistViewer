@@ -9,6 +9,8 @@ public enum ViewerAction: String, CaseIterable, Identifiable, Codable, Sendable 
     case previousImageAlt
     case firstImage
     case lastImage
+    case toggleSlideshow
+    case toggleShuffle
     case deleteImage
     case deleteImageAlt
     case toggleFullScreen
@@ -23,6 +25,7 @@ public enum ViewerAction: String, CaseIterable, Identifiable, Codable, Sendable 
     case toggleUpscale
     case compareBaseline
     case cycleScalingFilter
+    case cycleBackground
     case toggleHUD
     case quitOrClose
 
@@ -36,6 +39,8 @@ public enum ViewerAction: String, CaseIterable, Identifiable, Codable, Sendable 
         case .previousImageAlt: return "Previous Image (Alt)"
         case .firstImage: return "First Image in Folder"
         case .lastImage: return "Last Image in Folder"
+        case .toggleSlideshow: return "Play / Pause Slideshow"
+        case .toggleShuffle: return "Toggle Shuffle (Random Order)"
         case .deleteImage: return "Delete / Move to Trash"
         case .deleteImageAlt: return "Delete / Move to Trash (Alt)"
         case .toggleFullScreen: return "Toggle Full Screen"
@@ -50,6 +55,7 @@ public enum ViewerAction: String, CaseIterable, Identifiable, Codable, Sendable 
         case .toggleUpscale: return "Toggle Small-Image Upscaling"
         case .compareBaseline: return "A/B Compare Scaling (Baseline)"
         case .cycleScalingFilter: return "Cycle Upscaler / Downscaler"
+        case .cycleBackground: return "Cycle Canvas Background"
         case .toggleHUD: return "Pin / Unpin Floating HUD"
         case .quitOrClose: return "Quit / Close Viewer"
         }
@@ -63,6 +69,8 @@ public enum ViewerAction: String, CaseIterable, Identifiable, Codable, Sendable 
         case .previousImageAlt: return KeyBinding(keyCode: 49, modifiers: [.shift]) // Shift+Space
         case .firstImage: return KeyBinding(keyCode: 115, modifiers: []) // Home
         case .lastImage: return KeyBinding(keyCode: 119, modifiers: []) // End
+        case .toggleSlideshow: return KeyBinding(keyCode: 35, modifiers: []) // P
+        case .toggleShuffle: return KeyBinding(keyCode: 7, modifiers: []) // X
         case .deleteImage: return KeyBinding(keyCode: 117, modifiers: []) // Forward Delete (DEL)
         case .deleteImageAlt: return KeyBinding(keyCode: 51, modifiers: []) // Backspace (⌫)
         case .toggleFullScreen: return KeyBinding(keyCode: 3, modifiers: []) // F
@@ -77,6 +85,7 @@ public enum ViewerAction: String, CaseIterable, Identifiable, Codable, Sendable 
         case .toggleUpscale: return KeyBinding(keyCode: 32, modifiers: []) // U
         case .compareBaseline: return KeyBinding(keyCode: 8, modifiers: []) // C
         case .cycleScalingFilter: return KeyBinding(keyCode: 1, modifiers: []) // S
+        case .cycleBackground: return KeyBinding(keyCode: 11, modifiers: []) // B
         case .toggleHUD: return KeyBinding(keyCode: 34, modifiers: []) // I
         case .quitOrClose: return KeyBinding(keyCode: 53, modifiers: []) // ESC
         }

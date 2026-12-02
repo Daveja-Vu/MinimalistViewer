@@ -3,12 +3,34 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
+public enum DecodedPixelFormat: Sendable {
+    case rgba8SRGB
+    case rgba16Float
+}
+
 public struct DecodedFrame: Sendable {
     public let pixels: Data
     public let width: Int
     public let height: Int
     public let bytesPerRow: Int
     public let duration: TimeInterval
+    public let pixelFormat: DecodedPixelFormat
+
+    public init(
+        pixels: Data,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        duration: TimeInterval,
+        pixelFormat: DecodedPixelFormat = .rgba8SRGB
+    ) {
+        self.pixels = pixels
+        self.width = width
+        self.height = height
+        self.bytesPerRow = bytesPerRow
+        self.duration = duration
+        self.pixelFormat = pixelFormat
+    }
 }
 
 public struct LoadedImage: Sendable {
@@ -19,6 +41,7 @@ public struct LoadedImage: Sendable {
     public let fileSizeBytes: Int64
     public let formatName: String
     public let isLocalVolume: Bool
+    public let isHDR: Bool
 
     public var isAnimated: Bool { frames.count > 1 }
 }
@@ -158,42 +181,95 @@ public actor ImageLoader {
     }
 
     /// Lists sibling supported image URLs in the same folder without blocking on heavy network stats.
-    public static func listSiblingImages(for fileURL: URL) async -> (urls: [URL], currentIndex: Int, isLocal: Bool) {
+    public static func listSiblingImages(
+        for fileURL: URL,
+        sortBy: FolderSortField = .name,
+        ascending: Bool = true
+    ) async -> (urls: [URL], currentIndex: Int, isLocal: Bool) {
         await Task.detached(priority: .userInitiated) {
             let standardized = fileURL.standardizedFileURL
             let folderURL = standardized.deletingLastPathComponent()
             let isLocal = (try? standardized.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) ?? false
 
+            // Request only the minimal resource key needed to minimize round-trips on SMB/NFS shares
+            var keys: [URLResourceKey] = [.isDirectoryKey]
+            switch sortBy {
+            case .name: break
+            case .dateModified: keys.append(.contentModificationDateKey)
+            case .dateCreated: keys.append(.creationDateKey)
+            case .fileSize: keys.append(.fileSizeKey)
+            }
+
             let contents: [URL]
             do {
-                // Only request .isDirectoryKey to minimize round-trips on SMB/NFS remote shares
                 contents = try FileManager.default.contentsOfDirectory(
                     at: folderURL,
-                    includingPropertiesForKeys: [.isDirectoryKey],
+                    includingPropertiesForKeys: keys,
                     options: [.skipsHiddenFiles]
                 )
             } catch {
                 return ([standardized], 0, isLocal)
             }
 
-            let images = contents
-                .filter { url in
-                    guard SupportedImageTypes.isSupported(url: url) else { return false }
-                    let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                    return !isDir
-                }
-                .map(\.standardizedFileURL)
-                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-
-            if let idx = images.firstIndex(of: standardized) {
-                return (images, idx, isLocal)
-            } else {
-                var merged = images
-                merged.append(standardized)
-                merged.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-                let idx = merged.firstIndex(of: standardized) ?? 0
-                return (merged, idx, isLocal)
+            struct SortItem {
+                let url: URL
+                let name: String
+                let date: Date
+                let size: Int
             }
+
+            var items: [SortItem] = []
+            items.reserveCapacity(contents.count)
+
+            for url in contents {
+                guard SupportedImageTypes.isSupported(url: url) else { continue }
+                let vals = try? url.resourceValues(forKeys: Set(keys))
+                if vals?.isDirectory == true { continue }
+
+                let stdURL = url.standardizedFileURL
+                let dateVal: Date
+                switch sortBy {
+                case .dateModified: dateVal = vals?.contentModificationDate ?? .distantPast
+                case .dateCreated: dateVal = vals?.creationDate ?? .distantPast
+                case .name, .fileSize: dateVal = .distantPast
+                }
+                let sizeVal = (sortBy == .fileSize) ? (vals?.fileSize ?? 0) : 0
+
+                items.append(SortItem(url: stdURL, name: stdURL.lastPathComponent, date: dateVal, size: sizeVal))
+            }
+
+            if !items.contains(where: { $0.url == standardized }) {
+                let vals = try? standardized.resourceValues(forKeys: Set(keys))
+                let dateVal: Date
+                switch sortBy {
+                case .dateModified: dateVal = vals?.contentModificationDate ?? .distantPast
+                case .dateCreated: dateVal = vals?.creationDate ?? .distantPast
+                case .name, .fileSize: dateVal = .distantPast
+                }
+                let sizeVal = (sortBy == .fileSize) ? (vals?.fileSize ?? 0) : 0
+                items.append(SortItem(url: standardized, name: standardized.lastPathComponent, date: dateVal, size: sizeVal))
+            }
+
+            items.sort { lhs, rhs in
+                let primaryOrdered: ComparisonResult
+                switch sortBy {
+                case .name:
+                    primaryOrdered = lhs.name.localizedStandardCompare(rhs.name)
+                case .dateModified, .dateCreated:
+                    if lhs.date < rhs.date { primaryOrdered = .orderedAscending }
+                    else if lhs.date > rhs.date { primaryOrdered = .orderedDescending }
+                    else { primaryOrdered = lhs.name.localizedStandardCompare(rhs.name) }
+                case .fileSize:
+                    if lhs.size < rhs.size { primaryOrdered = .orderedAscending }
+                    else if lhs.size > rhs.size { primaryOrdered = .orderedDescending }
+                    else { primaryOrdered = lhs.name.localizedStandardCompare(rhs.name) }
+                }
+                return ascending ? (primaryOrdered == .orderedAscending) : (primaryOrdered == .orderedDescending)
+            }
+
+            let urls = items.map(\.url)
+            let idx = urls.firstIndex(of: standardized) ?? 0
+            return (urls, idx, isLocal)
         }.value
     }
 
@@ -232,16 +308,28 @@ public actor ImageLoader {
         decodedFrames.reserveCapacity(targetFrameCount)
 
         let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let extendedLinearP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+        var imageIsHDR = false
 
         for index in 0..<targetFrameCount {
             if Task.isCancelled {
                 throw CancellationError()
             }
 
-            let decodeOptions: [CFString: Any] = [
+            let hasGainMap = (CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+                source,
+                index,
+                kCGImageAuxiliaryDataTypeHDRGainMap
+            ) != nil)
+
+            var decodeOptions: [CFString: Any] = [
                 kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceShouldAllowFloat: false
+                kCGImageSourceShouldAllowFloat: true
             ]
+            if targetFrameCount == 1 {
+                decodeOptions[kCGImageSourceDecodeRequest] = kCGImageSourceDecodeToHDR
+            }
+
             guard let cgImage = CGImageSourceCreateImageAtIndex(source, index, decodeOptions as CFDictionary) else {
                 if index == 0 {
                     throw ImageLoadError.decodeFailed(url)
@@ -253,12 +341,27 @@ public actor ImageLoader {
             let orientationRaw = (props?[kCGImagePropertyOrientation] as? UInt32) ?? 1
             let duration = targetFrameCount > 1 ? Self.frameDuration(from: props) : 0.0
 
-            guard let frame = Self.renderToDisplayP3RGBA8(
-                cgImage: cgImage,
-                orientation: orientationRaw,
-                duration: duration,
-                colorSpace: displayP3
-            ) else {
+            let frameIsHDR = (targetFrameCount == 1) && Self.isHDRImage(cgImage, hasGainMap: hasGainMap)
+            let frame: DecodedFrame?
+            if frameIsHDR, let hdrSpace = extendedLinearP3,
+               let hdrFrame = Self.renderToExtendedLinearP3RGBA16F(
+                   cgImage: cgImage,
+                   orientation: orientationRaw,
+                   duration: duration,
+                   colorSpace: hdrSpace
+               ) {
+                frame = hdrFrame
+                imageIsHDR = true
+            } else {
+                frame = Self.renderToDisplayP3RGBA8(
+                    cgImage: cgImage,
+                    orientation: orientationRaw,
+                    duration: duration,
+                    colorSpace: displayP3
+                )
+            }
+
+            guard let frame else {
                 if index == 0 {
                     throw ImageLoadError.decodeFailed(url)
                 }
@@ -287,7 +390,76 @@ public actor ImageLoader {
             frames: decodedFrames,
             fileSizeBytes: Int64(data.count),
             formatName: formatName,
-            isLocalVolume: isLocal
+            isLocalVolume: isLocal,
+            isHDR: imageIsHDR
+        )
+    }
+
+    private static func isHDRImage(_ cgImage: CGImage, hasGainMap: Bool) -> Bool {
+        if hasGainMap { return true }
+        if #available(macOS 15.0, *), cgImage.shouldToneMap { return true }
+        if let cs = cgImage.colorSpace {
+            if CGColorSpaceUsesITUR_2100TF(cs) || CGColorSpaceUsesExtendedRange(cs) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Renders an HDR CGImage into premultiplied 16-bit half-float Extended Linear Display P3 (matches MTLPixelFormat.rgba16Float).
+    private static func renderToExtendedLinearP3RGBA16F(
+        cgImage: CGImage,
+        orientation: UInt32,
+        duration: TimeInterval,
+        colorSpace: CGColorSpace
+    ) -> DecodedFrame? {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        let swapsAxes = (orientation >= 5 && orientation <= 8)
+        let outW = swapsAxes ? srcH : srcW
+        let outH = swapsAxes ? srcW : srcH
+
+        // 8 bytes per pixel (4 × Float16), 64-byte row alignment
+        let rawRowBytes = outW * 8
+        let bytesPerRow = (rawRowBytes + 63) & ~63
+        var data = Data(count: bytesPerRow * outH)
+
+        let bitmapInfo =
+            CGBitmapInfo.floatComponents.rawValue |
+            CGBitmapInfo.byteOrder16Little.rawValue |
+            CGImageAlphaInfo.premultipliedLast.rawValue
+
+        let success: Bool = data.withUnsafeMutableBytes { rawBuf in
+            guard let baseAddress = rawBuf.baseAddress else { return false }
+            guard let ctx = CGContext(
+                data: baseAddress,
+                width: outW,
+                height: outH,
+                bitsPerComponent: 16,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) else {
+                return false
+            }
+
+            ctx.interpolationQuality = .none
+            let transform = Self.exifTransform(orientation: orientation, width: CGFloat(outW), height: CGFloat(outH))
+            ctx.concatenate(transform)
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: srcW, height: srcH))
+            return true
+        }
+
+        guard success else { return nil }
+        return DecodedFrame(
+            pixels: data,
+            width: outW,
+            height: outH,
+            bytesPerRow: bytesPerRow,
+            duration: duration,
+            pixelFormat: .rgba16Float
         )
     }
 

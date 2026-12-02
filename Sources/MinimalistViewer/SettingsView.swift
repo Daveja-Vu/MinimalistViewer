@@ -30,9 +30,16 @@ public struct SettingsView: View {
                 Toggle("Open files in instant full-screen (toolbars hidden)", isOn: $settings.openInFullScreen)
                 Toggle("Press ESC to quit completely", isOn: $settings.escQuitsApp)
                 Toggle("Show floating HUD on bottom hover", isOn: $settings.showHUDOnHover)
+                Picker("Canvas Background", selection: $settings.canvasBackground) {
+                    ForEach(CanvasBackground.allCases) { bg in
+                        Text(bg.shortName).tag(bg)
+                    }
+                }
+                .pickerStyle(.segmented)
             }
 
             Section("Scaling & Hardware Acceleration") {
+                Toggle("Display HDR / EDR highlights (iPhone HEIC, HDR AVIF/PNG)", isOn: $settings.enableHDR)
                 Toggle("Upscale small images to fill screen", isOn: $settings.upscaleSmallImages)
                 Picker("Upscaling Filter", selection: $settings.upscaleFilter) {
                     ForEach(UpscaleFilter.allCases) { filter in
@@ -64,6 +71,28 @@ public struct SettingsView: View {
             }
 
             Section("Navigation & File Actions") {
+                Picker("Sort Folder By", selection: $settings.folderSortField) {
+                    ForEach(FolderSortField.allCases) { field in
+                        Text(field.displayName).tag(field)
+                    }
+                }
+                .disabled(settings.shuffleFolderOrder)
+                Picker("Sort Order", selection: $settings.folderSortAscending) {
+                    Text(settings.folderSortField.directionLabel(ascending: true)).tag(true)
+                    Text(settings.folderSortField.directionLabel(ascending: false)).tag(false)
+                }
+                .pickerStyle(.segmented)
+                .disabled(settings.shuffleFolderOrder)
+                Toggle("Shuffle folder order (Random, no repeats)", isOn: $settings.shuffleFolderOrder)
+                HStack {
+                    Text("Slideshow Interval")
+                    Slider(value: $settings.slideshowInterval, in: 1.0...30.0, step: 1.0)
+                    Text("\(Int(settings.slideshowInterval.rounded()))s")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, alignment: .trailing)
+                }
+                Toggle("Keep display awake during slideshow", isOn: $settings.keepAwakeDuringSlideshow)
                 Toggle("Loop when reaching start/end of folder", isOn: $settings.loopFolderNavigation)
                 Toggle("Ask for confirmation before deleting", isOn: $settings.confirmBeforeDelete)
                 Toggle("Skip confirmation when Trash is unavailable", isOn: $settings.allowImmediatePermanentDelete)
@@ -252,6 +281,7 @@ private struct ShortcutsSettingsTab: View {
                     staticRow("Click Image", "Toggle Actual Size (1:1) / Fit")
                     staticRow("Scroll Wheel / Pinch", "Zoom at cursor")
                     staticRow("Click & Drag", "Pan image")
+                    staticRow("⌘S", "Save processed/upscaled copy")
                     staticRow("⌘C", "Copy image to clipboard")
                     staticRow("⌘R", "Reveal image in Finder")
                     staticRow("⌘Z", "Undo last Trash delete")

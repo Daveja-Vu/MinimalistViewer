@@ -2,9 +2,11 @@ import AppKit
 import SwiftUI
 
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var viewerController: ViewerWindowController?
     private var settingsWindow: NSWindow?
+    private var sortSubmenu: NSMenu?
+    private var slideshowMenuItem: NSMenuItem?
     private var didOpenFileOnLaunch = false
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -141,6 +143,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         viewerController?.revealCurrentImageInFinder()
     }
 
+    @objc public func saveProcessedImageMenu(_ sender: Any?) {
+        viewerController?.saveProcessedImage()
+    }
+
     @objc public func rotateCWMenu(_ sender: Any?) {
         viewerController?.rotateImage(quarterTurnsDelta: 1)
     }
@@ -155,6 +161,49 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc public func flipVerticalMenu(_ sender: Any?) {
         viewerController?.toggleFlipVertical()
+    }
+
+    @objc public func selectSortFieldMenu(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String,
+           let field = FolderSortField(rawValue: raw) {
+            AppSettings.shared.shuffleFolderOrder = false
+            AppSettings.shared.folderSortField = field
+        }
+    }
+
+    @objc public func selectSortDirectionMenu(_ sender: NSMenuItem) {
+        if let ascending = sender.representedObject as? Bool {
+            AppSettings.shared.shuffleFolderOrder = false
+            AppSettings.shared.folderSortAscending = ascending
+        }
+    }
+
+    @objc public func toggleShuffleMenu(_ sender: Any?) {
+        viewerController?.toggleShuffle()
+    }
+
+    @objc public func toggleSlideshowMenu(_ sender: Any?) {
+        viewerController?.toggleSlideshow()
+    }
+
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === sortSubmenu {
+            let settings = AppSettings.shared
+            for item in menu.items {
+                if item.action == #selector(toggleShuffleMenu(_:)) {
+                    item.state = settings.shuffleFolderOrder ? .on : .off
+                } else if let raw = item.representedObject as? String,
+                          let field = FolderSortField(rawValue: raw) {
+                    item.state = (!settings.shuffleFolderOrder && settings.folderSortField == field) ? .on : .off
+                } else if let asc = item.representedObject as? Bool {
+                    item.title = settings.folderSortField.directionLabel(ascending: asc)
+                    item.state = (!settings.shuffleFolderOrder && settings.folderSortAscending == asc) ? .on : .off
+                }
+            }
+        } else if let slideItem = slideshowMenuItem, menu.items.contains(slideItem) {
+            let playing = viewerController?.isSlideshowPlaying ?? false
+            slideItem.title = playing ? "Pause Slideshow" : "Start Slideshow"
+        }
     }
 
     // MARK: - Menu Bar
@@ -181,6 +230,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         fileMenuItem.submenu = fileMenu
 
         fileMenu.addItem(withTitle: "Open…", action: #selector(openDocument(_:)), keyEquivalent: "o")
+        fileMenu.addItem(withTitle: "Save Processed Image As…", action: #selector(saveProcessedImageMenu(_:)), keyEquivalent: "s")
         fileMenu.addItem(withTitle: "Reveal in Finder", action: #selector(revealInFinderMenu(_:)), keyEquivalent: "r")
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Move to Trash", action: #selector(deleteImageMenu(_:)), keyEquivalent: "\u{08}")
@@ -201,6 +251,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "View")
+        viewMenu.delegate = self
         viewMenuItem.submenu = viewMenu
 
         viewMenu.addItem(withTitle: "Toggle Full Screen", action: #selector(toggleFullScreenMenu(_:)), keyEquivalent: "f")
@@ -214,6 +265,32 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.addItem(withTitle: "Previous Image", action: #selector(previousImageMenu(_:)), keyEquivalent: "")
         viewMenu.addItem(withTitle: "First Image in Folder", action: #selector(firstImageMenu(_:)), keyEquivalent: "")
         viewMenu.addItem(withTitle: "Last Image in Folder", action: #selector(lastImageMenu(_:)), keyEquivalent: "")
+        viewMenu.addItem(.separator())
+
+        let slideItem = NSMenuItem(title: "Start Slideshow", action: #selector(toggleSlideshowMenu(_:)), keyEquivalent: "")
+        viewMenu.addItem(slideItem)
+        self.slideshowMenuItem = slideItem
+
+        let sortMenuItem = NSMenuItem(title: "Sort Folder By", action: nil, keyEquivalent: "")
+        let sortMenu = NSMenu(title: "Sort Folder By")
+        sortMenu.delegate = self
+        sortMenu.addItem(withTitle: "Shuffle (Random)", action: #selector(toggleShuffleMenu(_:)), keyEquivalent: "")
+        sortMenu.addItem(.separator())
+        for field in FolderSortField.allCases {
+            let item = NSMenuItem(title: field.displayName, action: #selector(selectSortFieldMenu(_:)), keyEquivalent: "")
+            item.representedObject = field.rawValue
+            sortMenu.addItem(item)
+        }
+        sortMenu.addItem(.separator())
+        let ascItem = NSMenuItem(title: "Ascending", action: #selector(selectSortDirectionMenu(_:)), keyEquivalent: "")
+        ascItem.representedObject = true
+        sortMenu.addItem(ascItem)
+        let descItem = NSMenuItem(title: "Descending", action: #selector(selectSortDirectionMenu(_:)), keyEquivalent: "")
+        descItem.representedObject = false
+        sortMenu.addItem(descItem)
+        sortMenuItem.submenu = sortMenu
+        viewMenu.addItem(sortMenuItem)
+        self.sortSubmenu = sortMenu
 
         NSApp.mainMenu = mainMenu
     }

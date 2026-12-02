@@ -9,8 +9,10 @@ A fast, minimalist (mostly), hardware-accelerated image viewer for macOS built w
 
 ## Features
 
-- **Apple Silicon Hardware Acceleration:** Uses `ImageIO` hardware decoders (`JPG`, `PNG`, `HEIC/HEIF`, `GIF`, `WebP`, `AVIF`, `TIFF`, `BMP`, `ICO`, `JP2` — non-RAW) with EXIF orientation and Display P3 color support, rendered on-demand on the GPU with Metal (0% idle CPU/GPU).
+- **Apple Silicon Hardware Acceleration & HDR/EDR:** Uses `ImageIO` hardware decoders (`JPG`, `PNG`, `HEIC/HEIF`, `GIF`, `WebP`, `AVIF`, `TIFF`, `BMP`, `ICO`, `JP2` — non-RAW) with EXIF orientation, Display P3, and 16-bit half-float **HDR / EDR** (iPhone Gain Maps, HDR AVIF/PNG) rendered on-demand on Metal (0% idle CPU/GPU).
 - **Five GPU & Neural Engine Upscaling Modes + Sharp MPS Downscaling:** Exact 1:1 physical pixel rendering, 16-bit linear-float **MPS Lanczos** or **Hardware Mipmap** downscaling for large images, and selectable **Lanczos-3**, **Bicubic**, **Bilinear**, **MetalFX Spatial**, and **Core ML Neural Engine** upscaling for small images.
+- **Save Processed Copy (`⌘S`):** Export the currently upscaled, downscaled, rotated, or mirrored image as PNG, JPEG, or HEIC without modifying the original file.
+- **Folder Sorting, Shuffle & Slideshow:** Sort by Name, Date Modified, Date Created, or File Size (asc/desc), deck-style no-repeat **Shuffle (`X`)**, and **Slideshow (`P`)** with configurable interval and display wake lock.
 - **Instant Full-Screen & Liquid Glass Chrome:** Opens double-clicked images directly in instant borderless full-screen with toolbars hidden and an auto-hiding **Liquid Glass** floating HUD on bottom hover.
 - **Remote-Share Friendly:** Non-sandboxed with async, non-`mmap` I/O for mounted SMB/NFS/WebDAV network shares.
 - **Fast Culling & Undo:** Move images to Trash with `DEL` / `⌫` and restore with `⌘Z` (with configurable confirmation and safe permanent-delete handling for shares without Trash support).
@@ -28,14 +30,18 @@ All keyboard shortcuts can be remapped in **Settings (`⌘,`) → Shortcuts**. D
 | **`←` / `Shift+Space`** | Previous image in folder |
 | **`Home`** | Jump to first image in folder |
 | **`End`** | Jump to last image in folder |
+| **`P`** | Play / Pause slideshow |
+| **`X`** | Toggle deck-style Shuffle (random order, no repeats) |
 | **`DEL` / `⌫`** | Move to Trash (configurable confirmation) |
 | **`⌘Z`** | Undo last Trash delete |
+| **`⌘S`** | Save processed / upscaled copy as PNG, JPEG, or HEIC |
 | **`⌘C`** | Copy current image to clipboard |
 | **`⌘R`** | Reveal current image in Finder |
 | **`R` / `⇧R`** | Rotate 90° clockwise / counterclockwise (instant GPU view rotation) |
 | **`H` / `V`** | Mirror horizontally / flip vertically (instant GPU flip) |
 | **`C`** | Instant A/B compare active scaler against baseline (0 ms) |
 | **`S`** | Cycle active upscaler / downscaler live |
+| **`B`** | Cycle canvas background (Black / Charcoal / Neutral Gray / Ambient Blurred) |
 | **`F`** | Toggle Instant Full-Screen / Windowed |
 | **`U`** | Toggle small-image upscaling |
 | **`I`** | Pin / unpin floating Liquid Glass HUD |

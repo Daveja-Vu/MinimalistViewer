@@ -21,13 +21,15 @@ private struct ShaderUniforms {
 @MainActor
 public final class MetalImageView: NSView {
     public var onZoomChanged: ((Double) -> Void)?
+    public var onUserZoomInteraction: (() -> Void)?
     public var onFileDropped: ((URL) -> Void)?
     public var onMouseMovedInView: ((NSPoint) -> Void)?
     public var onNeuralEnhancingChanged: ((Bool) -> Void)?
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
-    private let pipelineState: MTLRenderPipelineState
+    private let sdrPipelineState: MTLRenderPipelineState
+    private let hdrPipelineState: MTLRenderPipelineState
     private let linearMipSampler: MTLSamplerState
     private let metalLayer: CAMetalLayer
 
@@ -46,6 +48,7 @@ public final class MetalImageView: NSView {
     private var metalFXInputHeight: Int = 0
     private var metalFXOutputWidth: Int = 0
     private var metalFXOutputHeight: Int = 0
+    private var metalFXIsHDR: Bool = false
     private var metalFXLastSourceTexture: ObjectIdentifier?
 
     // Cached MPS Lanczos downscaler state (16-bit linear float)
@@ -128,6 +131,22 @@ public final class MetalImageView: NSView {
         }
     }
 
+    public var enableHDR: Bool = true {
+        didSet {
+            updateLayerColorMode()
+            renderNow()
+        }
+    }
+
+    public var canvasBackground: CanvasBackground = .black {
+        didSet {
+            renderNow()
+        }
+    }
+
+    private var currentImageIsHDR: Bool = false
+    private var useHDRLayer: Bool { enableHDR && currentImageIsHDR }
+
     public override var acceptsFirstResponder: Bool { true }
     public override var isOpaque: Bool { true }
 
@@ -156,15 +175,21 @@ public final class MetalImageView: NSView {
             fatalError("Failed to compile Metal shaders: \(error)")
         }
 
-        let pipelineDesc = MTLRenderPipelineDescriptor()
-        pipelineDesc.vertexFunction = library.makeFunction(name: "fullscreenVertex")
-        pipelineDesc.fragmentFunction = library.makeFunction(name: "imageFragment")
-        pipelineDesc.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
+        let sdrPipeDesc = MTLRenderPipelineDescriptor()
+        sdrPipeDesc.vertexFunction = library.makeFunction(name: "fullscreenVertex")
+        sdrPipeDesc.fragmentFunction = library.makeFunction(name: "imageFragment")
+        sdrPipeDesc.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
+
+        let hdrPipeDesc = MTLRenderPipelineDescriptor()
+        hdrPipeDesc.vertexFunction = library.makeFunction(name: "fullscreenVertex")
+        hdrPipeDesc.fragmentFunction = library.makeFunction(name: "imageFragment")
+        hdrPipeDesc.colorAttachments[0].pixelFormat = .rgba16Float
 
         do {
-            self.pipelineState = try device.makeRenderPipelineState(descriptor: pipelineDesc)
+            self.sdrPipelineState = try device.makeRenderPipelineState(descriptor: sdrPipeDesc)
+            self.hdrPipelineState = try device.makeRenderPipelineState(descriptor: hdrPipeDesc)
         } catch {
-            fatalError("Failed to create Metal pipeline state: \(error)")
+            fatalError("Failed to create Metal pipeline states: \(error)")
         }
 
         let samplerDesc = MTLSamplerDescriptor()
@@ -256,6 +281,8 @@ public final class MetalImageView: NSView {
         invalidateMPSCache()
         invalidateNeuralCache()
         currentLoadedImage = image
+        currentImageIsHDR = image.isHDR
+        updateLayerColorMode()
         frameTextures.removeAll(keepingCapacity: true)
         frameDurations.removeAll(keepingCapacity: true)
         currentFrameIndex = 0
@@ -268,13 +295,14 @@ public final class MetalImageView: NSView {
         let blitEncoder = cmdBuf.makeBlitCommandEncoder()
 
         for frame in image.frames {
+            let mtlFormat: MTLPixelFormat = (frame.pixelFormat == .rgba16Float) ? .rgba16Float : .rgba8Unorm_srgb
             let desc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm_srgb,
+                pixelFormat: mtlFormat,
                 width: frame.width,
                 height: frame.height,
                 mipmapped: true
             )
-            desc.usage = [.shaderRead, .pixelFormatView]
+            desc.usage = (mtlFormat == .rgba8Unorm_srgb) ? [.shaderRead, .pixelFormatView] : [.shaderRead]
             desc.storageMode = .shared
 
             guard let tex = device.makeTexture(descriptor: desc) else { continue }
@@ -317,10 +345,28 @@ public final class MetalImageView: NSView {
         invalidateMPSCache()
         invalidateNeuralCache()
         currentLoadedImage = nil
+        currentImageIsHDR = false
+        updateLayerColorMode()
         frameTextures.removeAll()
         frameDurations.removeAll()
         imageSize = .zero
         renderNow()
+    }
+
+    private func updateLayerColorMode() {
+        if useHDRLayer {
+            if metalLayer.pixelFormat != .rgba16Float {
+                metalLayer.pixelFormat = .rgba16Float
+                metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+            }
+            metalLayer.wantsExtendedDynamicRangeContent = true
+        } else {
+            if metalLayer.pixelFormat != .bgra8Unorm_srgb {
+                metalLayer.pixelFormat = .bgra8Unorm_srgb
+                metalLayer.colorspace = CGColorSpace(name: CGColorSpace.displayP3)
+            }
+            metalLayer.wantsExtendedDynamicRangeContent = false
+        }
     }
 
     private func invalidateNeuralCache() {
@@ -344,6 +390,7 @@ public final class MetalImageView: NSView {
               scale > 1.01,
               let image = currentLoadedImage,
               !image.isAnimated,
+              !image.isHDR,
               let firstFrame = image.frames.first,
               image.width * image.height <= 1920 * 1080,
               let modelURL = CoreMLModelManager.shared.activeModelURL else {
@@ -520,65 +567,92 @@ public final class MetalImageView: NSView {
         let outH = Int((CGFloat(inH) * mfxScale).rounded())
         guard outW > inW, outH > inH else { return nil }
 
+        let isHDRSource = (sourceTexture.pixelFormat == .rgba16Float)
+
         if metalFXScaler == nil ||
             metalFXInputWidth != inW ||
             metalFXInputHeight != inH ||
             metalFXOutputWidth != outW ||
-            metalFXOutputHeight != outH {
+            metalFXOutputHeight != outH ||
+            metalFXIsHDR != isHDRSource {
             let desc = MTLFXSpatialScalerDescriptor()
             desc.inputWidth = inW
             desc.inputHeight = inH
             desc.outputWidth = outW
             desc.outputHeight = outH
-            desc.colorTextureFormat = .rgba8Unorm
-            desc.outputTextureFormat = .rgba8Unorm
-            desc.colorProcessingMode = .perceptual
+            if isHDRSource {
+                desc.colorTextureFormat = .rgba16Float
+                desc.outputTextureFormat = .rgba16Float
+                desc.colorProcessingMode = .hdr
+            } else {
+                desc.colorTextureFormat = .rgba8Unorm
+                desc.outputTextureFormat = .rgba8Unorm
+                desc.colorProcessingMode = .perceptual
+            }
 
             guard let scaler = desc.makeSpatialScaler(device: device) else {
                 return nil
             }
 
+            let outFormat: MTLPixelFormat = isHDRSource ? .rgba16Float : .rgba8Unorm
             let outDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm,
+                pixelFormat: outFormat,
                 width: outW,
                 height: outH,
                 mipmapped: false
             )
-            outDesc.usage = [.shaderRead, .shaderWrite, .renderTarget, .pixelFormatView]
+            outDesc.usage = isHDRSource
+                ? [.shaderRead, .shaderWrite, .renderTarget]
+                : [.shaderRead, .shaderWrite, .renderTarget, .pixelFormatView]
             outDesc.storageMode = .private
 
-            guard let outTex = device.makeTexture(descriptor: outDesc),
-                  let srgbView = outTex.makeTextureView(pixelFormat: .rgba8Unorm_srgb) else {
+            guard let outTex = device.makeTexture(descriptor: outDesc) else {
                 return nil
+            }
+            let sampleTex: MTLTexture
+            if isHDRSource {
+                sampleTex = outTex
+            } else {
+                guard let srgbView = outTex.makeTextureView(pixelFormat: .rgba8Unorm_srgb) else {
+                    return nil
+                }
+                sampleTex = srgbView
             }
 
             metalFXScaler = scaler
             metalFXOutputTexture = outTex
-            metalFXOutputSRGBView = srgbView
+            metalFXOutputSRGBView = sampleTex
             metalFXInputWidth = inW
             metalFXInputHeight = inH
             metalFXOutputWidth = outW
             metalFXOutputHeight = outH
+            metalFXIsHDR = isHDRSource
             metalFXLastSourceTexture = nil
         }
 
         guard let scaler = metalFXScaler,
               let outTex = metalFXOutputTexture,
-              let srgbView = metalFXOutputSRGBView else {
+              let sampleTex = metalFXOutputSRGBView else {
             return nil
         }
 
         let sourceID = ObjectIdentifier(sourceTexture)
         if metalFXLastSourceTexture != sourceID {
-            guard let inputView = sourceTexture.makeTextureView(
-                pixelFormat: .rgba8Unorm,
-                textureType: .type2D,
-                levels: 0..<1,
-                slices: 0..<1
-            ) else {
-                return nil
+            let inputTex: MTLTexture
+            if isHDRSource {
+                inputTex = sourceTexture
+            } else {
+                guard let inputView = sourceTexture.makeTextureView(
+                    pixelFormat: .rgba8Unorm,
+                    textureType: .type2D,
+                    levels: 0..<1,
+                    slices: 0..<1
+                ) else {
+                    return nil
+                }
+                inputTex = inputView
             }
-            scaler.colorTexture = inputView
+            scaler.colorTexture = inputTex
             scaler.outputTexture = outTex
             scaler.inputContentWidth = inW
             scaler.inputContentHeight = inH
@@ -587,7 +661,7 @@ public final class MetalImageView: NSView {
         }
 
         let effectiveScale = scale * (CGFloat(inW) / CGFloat(outW))
-        return (srgbView, effectiveScale)
+        return (sampleTex, effectiveScale)
     }
 
     private func startAnimation() {
@@ -801,6 +875,7 @@ public final class MetalImageView: NSView {
             didDrag = false
         } else {
             let pt = convert(event.locationInWindow, from: nil)
+            onUserZoomInteraction?()
             toggleActualSize(anchoredAt: pt)
         }
     }
@@ -827,6 +902,7 @@ public final class MetalImageView: NSView {
         let factor = exp(delta * sensitivity)
         guard factor.isFinite, abs(factor - 1.0) > 0.0001 else { return }
 
+        onUserZoomInteraction?()
         zoom(to: scale * factor, anchoredAt: pt)
         isAtCustomZoom = true
     }
@@ -837,6 +913,7 @@ public final class MetalImageView: NSView {
         if event.phase == .began {
             pinchBaseScale = scale
         }
+        onUserZoomInteraction?()
         let factor = max(0.05, 1.0 + event.magnification)
         zoom(to: scale * factor, anchoredAt: pt)
         isAtCustomZoom = true
@@ -859,6 +936,201 @@ public final class MetalImageView: NSView {
         }
         onFileDropped?(first)
         return true
+    }
+
+    public var activeNeuralScaleFactor: CGFloat? {
+        guard upscaleFilter == .neuralEngine, neuralTexture != nil else { return nil }
+        return neuralScaleFactor
+    }
+
+    /// Renders the full processed image (active scaler, Neural Strength blend, rotation, and flip)
+    /// offscreen on the Metal GPU into a Display P3 CGImage for lossless/high-quality export.
+    public func renderProcessedCGImage(targetScale: CGFloat) -> CGImage? {
+        guard currentFrameIndex < frameTextures.count else { return nil }
+        let oriented = orientedImageSize
+        guard oriented.width > 0, oriented.height > 0 else { return nil }
+
+        let clampedScale = max(0.05, min(targetScale, 8.0))
+        let outW = max(1, min(16384, Int((oriented.width * clampedScale).rounded())))
+        let outH = max(1, min(16384, Int((oriented.height * clampedScale).rounded())))
+
+        let outDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm_srgb,
+            width: outW,
+            height: outH,
+            mipmapped: false
+        )
+        outDesc.usage = [.renderTarget, .shaderRead]
+        outDesc.storageMode = .shared
+
+        guard let outTex = device.makeTexture(descriptor: outDesc),
+              let cmdBuf = commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        let sourceTex = frameTextures[currentFrameIndex]
+        var drawTexture: MTLTexture = sourceTex
+        var blendNeuralTexture: MTLTexture?
+        var drawImageSize = imageSize
+        var drawScale = clampedScale
+        var drawFilterMode: Int32 = (upscaleFilter == .metalFX || upscaleFilter == .neuralEngine) ? 0 : Int32(upscaleFilter.rawValue)
+        var drawNeuralBlend: Float = 0.0
+        var drawNeuralScale: Float = 1.0
+
+        if isComparingBaseline {
+            drawFilterMode = 0
+        } else if clampedScale < 0.999 && downscaleFilter == .lanczosMPS {
+            let mpsW = Int((CGFloat(sourceTex.width) * clampedScale).rounded())
+            let mpsH = Int((CGFloat(sourceTex.height) * clampedScale).rounded())
+            if mpsW >= 16, mpsH >= 16, mpsW < sourceTex.width, mpsH < sourceTex.height, mpsW <= 8192, mpsH <= 8192 {
+                let mpsDesc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba16Float,
+                    width: mpsW,
+                    height: mpsH,
+                    mipmapped: false
+                )
+                mpsDesc.usage = [.shaderRead, .shaderWrite]
+                mpsDesc.storageMode = .private
+                if let mpsTex = device.makeTexture(descriptor: mpsDesc) {
+                    mpsLanczosScaler.encode(
+                        commandBuffer: cmdBuf,
+                        sourceTexture: sourceTex,
+                        destinationTexture: mpsTex
+                    )
+                    drawTexture = mpsTex
+                    drawImageSize = CGSize(width: mpsW, height: mpsH)
+                    drawScale = clampedScale * (CGFloat(sourceTex.width) / CGFloat(mpsW))
+                    drawFilterMode = 0
+                }
+            }
+        } else if upscaleFilter == .neuralEngine && clampedScale > 1.01, let nTex = neuralTexture {
+            drawTexture = sourceTex
+            blendNeuralTexture = nTex
+            drawImageSize = imageSize
+            drawScale = clampedScale
+            drawFilterMode = 0
+            drawNeuralBlend = min(max(neuralStrength, 0.0), 1.0)
+            drawNeuralScale = Float(neuralScaleFactor)
+        } else if upscaleFilter == .metalFX && clampedScale > 1.001 && MTLFXSpatialScalerDescriptor.supportsDevice(device) {
+            let inW = sourceTex.width
+            let inH = sourceTex.height
+            let maxScaleByDim = min(8192.0 / CGFloat(inW), 8192.0 / CGFloat(inH))
+            let mfxScale = min(clampedScale, 4.0, maxScaleByDim)
+            let mfxW = Int((CGFloat(inW) * mfxScale).rounded())
+            let mfxH = Int((CGFloat(inH) * mfxScale).rounded())
+
+            if mfxW > inW && mfxH > inH {
+                let isHDRSource = (sourceTex.pixelFormat == .rgba16Float)
+                let mfxDesc = MTLFXSpatialScalerDescriptor()
+                mfxDesc.inputWidth = inW
+                mfxDesc.inputHeight = inH
+                mfxDesc.outputWidth = mfxW
+                mfxDesc.outputHeight = mfxH
+                mfxDesc.colorTextureFormat = isHDRSource ? .rgba16Float : .rgba8Unorm
+                mfxDesc.outputTextureFormat = isHDRSource ? .rgba16Float : .rgba8Unorm
+                mfxDesc.colorProcessingMode = isHDRSource ? .hdr : .perceptual
+
+                let mfxOutDesc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: isHDRSource ? .rgba16Float : .rgba8Unorm,
+                    width: mfxW,
+                    height: mfxH,
+                    mipmapped: false
+                )
+                mfxOutDesc.usage = isHDRSource
+                    ? [.shaderRead, .shaderWrite, .renderTarget]
+                    : [.shaderRead, .shaderWrite, .renderTarget, .pixelFormatView]
+                mfxOutDesc.storageMode = .private
+
+                if let scaler = mfxDesc.makeSpatialScaler(device: device),
+                   let mfxOutTex = device.makeTexture(descriptor: mfxOutDesc) {
+                    let inputTex: MTLTexture? = isHDRSource
+                        ? sourceTex
+                        : sourceTex.makeTextureView(pixelFormat: .rgba8Unorm, textureType: .type2D, levels: 0..<1, slices: 0..<1)
+                    let sampleTex: MTLTexture? = isHDRSource
+                        ? mfxOutTex
+                        : mfxOutTex.makeTextureView(pixelFormat: .rgba8Unorm_srgb)
+
+                    if let inputTex, let sampleTex {
+                        scaler.colorTexture = inputTex
+                        scaler.outputTexture = mfxOutTex
+                        scaler.inputContentWidth = inW
+                        scaler.inputContentHeight = inH
+                        scaler.encode(commandBuffer: cmdBuf)
+                        drawTexture = sampleTex
+                        drawImageSize = CGSize(width: mfxW, height: mfxH)
+                        drawScale = clampedScale * (CGFloat(inW) / CGFloat(mfxW))
+                        drawFilterMode = 0
+                    }
+                }
+            }
+        }
+
+        let passDesc = MTLRenderPassDescriptor()
+        passDesc.colorAttachments[0].texture = outTex
+        passDesc.colorAttachments[0].loadAction = .clear
+        passDesc.colorAttachments[0].storeAction = .store
+        passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else {
+            return nil
+        }
+
+        let flagsMask: Int32 = (isFlippedHorizontal ? 1 : 0) | (isFlippedVertical ? 2 : 0)
+        var uniforms = ShaderUniforms(
+            viewportSize: SIMD2<Float>(Float(outW), Float(outH)),
+            imageSize: SIMD2<Float>(Float(drawImageSize.width), Float(drawImageSize.height)),
+            panOffset: SIMD2<Float>(0, 0),
+            scale: Float(drawScale),
+            filterMode: drawFilterMode,
+            neuralBlend: drawNeuralBlend,
+            neuralScaleFactor: drawNeuralScale,
+            rotationQuarterTurns: Int32(rotationQuarterTurns),
+            flipMask: flagsMask,
+            backgroundColor: SIMD4<Float>(0, 0, 0, 0)
+        )
+
+        encoder.setRenderPipelineState(sdrPipelineState)
+        encoder.setFragmentTexture(drawTexture, index: 0)
+        encoder.setFragmentTexture(blendNeuralTexture ?? drawTexture, index: 1)
+        encoder.setFragmentTexture(sourceTex, index: 2)
+        encoder.setFragmentSamplerState(linearMipSampler, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+
+        let bytesPerRow = outW * 4
+        var pixelData = Data(count: bytesPerRow * outH)
+        pixelData.withUnsafeMutableBytes { rawBuf in
+            if let base = rawBuf.baseAddress {
+                outTex.getBytes(
+                    base,
+                    bytesPerRow: bytesPerRow,
+                    from: MTLRegionMake2D(0, 0, outW, outH),
+                    mipmapLevel: 0
+                )
+            }
+        }
+
+        guard let provider = CGDataProvider(data: pixelData as CFData) else { return nil }
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+
+        return CGImage(
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
     }
 
     // MARK: - On-Demand Metal Rendering
@@ -912,17 +1184,30 @@ public final class MetalImageView: NSView {
             }
         }
 
+        let bgRGB = canvasBackground.linearRGB
         let passDesc = MTLRenderPassDescriptor()
         passDesc.colorAttachments[0].texture = drawable.texture
         passDesc.colorAttachments[0].loadAction = .clear
         passDesc.colorAttachments[0].storeAction = .store
-        passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0.015, green: 0.015, blue: 0.018, alpha: 1.0)
+        passDesc.colorAttachments[0].clearColor = MTLClearColor(
+            red: Double(bgRGB.x),
+            green: Double(bgRGB.y),
+            blue: Double(bgRGB.z),
+            alpha: 1.0
+        )
 
         guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else {
             return
         }
 
         if let tex = drawTexture {
+            let sourceTex = frameTextures[currentFrameIndex]
+            let flagsMask: Int32 =
+                (isFlippedHorizontal ? 1 : 0) |
+                (isFlippedVertical ? 2 : 0) |
+                (useHDRLayer ? 4 : 0) |
+                (canvasBackground == .blurred ? 8 : 0)
+
             var uniforms = ShaderUniforms(
                 viewportSize: SIMD2<Float>(Float(metalLayer.drawableSize.width), Float(metalLayer.drawableSize.height)),
                 imageSize: SIMD2<Float>(Float(drawImageSize.width), Float(drawImageSize.height)),
@@ -932,13 +1217,14 @@ public final class MetalImageView: NSView {
                 neuralBlend: drawNeuralBlend,
                 neuralScaleFactor: drawNeuralScale,
                 rotationQuarterTurns: Int32(rotationQuarterTurns),
-                flipMask: (isFlippedHorizontal ? 1 : 0) | (isFlippedVertical ? 2 : 0),
-                backgroundColor: SIMD4<Float>(0.015, 0.015, 0.018, 1.0)
+                flipMask: flagsMask,
+                backgroundColor: SIMD4<Float>(bgRGB.x, bgRGB.y, bgRGB.z, 1.0)
             )
 
-            encoder.setRenderPipelineState(pipelineState)
+            encoder.setRenderPipelineState(useHDRLayer ? hdrPipelineState : sdrPipelineState)
             encoder.setFragmentTexture(tex, index: 0)
             encoder.setFragmentTexture(blendNeuralTexture ?? tex, index: 1)
+            encoder.setFragmentTexture(sourceTex, index: 2)
             encoder.setFragmentSamplerState(linearMipSampler, index: 0)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -1007,7 +1293,7 @@ public final class MetalImageView: NSView {
         return tex.read(uint2(c));
     }
 
-    inline float4 sampleLanczos3(texture2d<float> tex, float2 imgPx, int2 maxCoord) {
+    inline float4 sampleLanczos3(texture2d<float> tex, float2 imgPx, int2 maxCoord, bool preserveHDR) {
         float2 p = imgPx - 0.5;
         int2 base = int2(floor(p));
         float2 f = p - float2(base);
@@ -1032,16 +1318,75 @@ public final class MetalImageView: NSView {
             accum += rowAccum * wy[j];
             wSum += rowW * wy[j];
         }
-        return clamp(accum / max(wSum, 1e-5), 0.0, 1.0);
+        float4 res = accum / max(wSum, 1e-5);
+        if (preserveHDR) {
+            return float4(max(res.rgb, float3(0.0)), clamp(res.a, 0.0, 1.0));
+        }
+        return clamp(res, 0.0, 1.0);
+    }
+
+    inline float3 sampleAmbientBackground(
+        texture2d<float> bgTex,
+        sampler mipSampler,
+        float2 fragPos,
+        constant Uniforms& u
+    ) {
+        // Aspect-fill the viewport with the source texture's lowest mip levels for a soft ambient glow
+        float2 vp = max(u.viewportSize, float2(1.0));
+        float2 texSize = float2(bgTex.get_width(), bgTex.get_height());
+        float2 orientedSize = ((u.rotationQuarterTurns & 1) != 0) ? float2(texSize.y, texSize.x) : texSize;
+        float fillScale = max(vp.x / max(orientedSize.x, 1.0), vp.y / max(orientedSize.y, 1.0));
+
+        float2 c = fragPos - vp * 0.5;
+        if ((u.flipMask & 1) != 0) c.x = -c.x;
+        if ((u.flipMask & 2) != 0) c.y = -c.y;
+
+        float2 rc = c;
+        if (u.rotationQuarterTurns == 1) {
+            rc = float2(c.y, -c.x);
+        } else if (u.rotationQuarterTurns == 2) {
+            rc = float2(-c.x, -c.y);
+        } else if (u.rotationQuarterTurns == 3) {
+            rc = float2(-c.y, c.x);
+        }
+
+        float2 uv = (rc / fillScale + texSize * 0.5) / texSize;
+        float mipCount = float(bgTex.get_num_mip_levels());
+        float lod = clamp(mipCount - 4.0, 2.0, max(2.0, mipCount - 1.0));
+
+        // 9-tap wide disc sample across the coarse mip level for a silky-smooth colorful glow
+        float2 r = float2(0.045, 0.045);
+        float3 col = bgTex.sample(mipSampler, uv, level(lod)).rgb * 0.24;
+        col += bgTex.sample(mipSampler, uv + float2( r.x,  0.0), level(lod)).rgb * 0.11;
+        col += bgTex.sample(mipSampler, uv + float2(-r.x,  0.0), level(lod)).rgb * 0.11;
+        col += bgTex.sample(mipSampler, uv + float2( 0.0,  r.y), level(lod)).rgb * 0.11;
+        col += bgTex.sample(mipSampler, uv + float2( 0.0, -r.y), level(lod)).rgb * 0.11;
+        col += bgTex.sample(mipSampler, uv + float2( r.x,  r.y), level(lod)).rgb * 0.08;
+        col += bgTex.sample(mipSampler, uv + float2(-r.x,  r.y), level(lod)).rgb * 0.08;
+        col += bgTex.sample(mipSampler, uv + float2( r.x, -r.y), level(lod)).rgb * 0.08;
+        col += bgTex.sample(mipSampler, uv + float2(-r.x, -r.y), level(lod)).rgb * 0.08;
+
+        // Gently boost color saturation so the ambient glow pulls rich tones from the photo
+        col = clamp(col, 0.0, 1.0);
+        float luma = dot(col, float3(0.22897, 0.69174, 0.07929));
+        col = max(mix(float3(luma), col, 1.4), float3(0.0));
+
+        // Soft brightness + gentle edge vignette so the foreground photo remains the clear hero
+        float2 normPos = (fragPos / vp) * 2.0 - 1.0;
+        float vig = clamp(1.0 - dot(normPos, normPos) * 0.18, 0.62, 1.0);
+        return clamp(col * 0.30 * vig, 0.0, 1.0);
     }
 
     fragment float4 imageFragment(
         VertexOut in [[stage_in]],
         texture2d<float> imgTex [[texture(0)]],
         texture2d<float> neuralTex [[texture(1)]],
+        texture2d<float> bgTex [[texture(2)]],
         sampler mipSampler [[sampler(0)]],
         constant Uniforms& u [[buffer(0)]]
     ) {
+        bool useBlurredBG = ((u.flipMask & 8) != 0);
+
         float2 centered = in.position.xy - u.viewportSize * 0.5 - u.panOffset;
         if ((u.flipMask & 1) != 0) {
             centered.x = -centered.x;
@@ -1060,10 +1405,14 @@ public final class MetalImageView: NSView {
         float2 imgPx = rotCentered / u.scale + u.imageSize * 0.5;
 
         if (imgPx.x < 0.0 || imgPx.y < 0.0 || imgPx.x >= u.imageSize.x || imgPx.y >= u.imageSize.y) {
+            if (useBlurredBG) {
+                return float4(sampleAmbientBackground(bgTex, mipSampler, in.position.xy, u), 1.0);
+            }
             return u.backgroundColor;
         }
 
         int2 maxCoord = int2(u.imageSize) - int2(1);
+        bool preserveHDR = ((u.flipMask & 4) != 0);
         float4 sampled = float4(0.0);
 
         if (u.neuralBlend < 0.999) {
@@ -1077,7 +1426,7 @@ public final class MetalImageView: NSView {
                 sampled = imgTex.sample(mipSampler, uv, level(lod));
             } else if (u.filterMode == 0) {
                 // Lanczos-3 6x6 separable upscale in linear light
-                sampled = sampleLanczos3(imgTex, imgPx, maxCoord);
+                sampled = sampleLanczos3(imgTex, imgPx, maxCoord, preserveHDR);
             } else if (u.filterMode == 1) {
                 // Catmull-Rom Bicubic 4x4 separable upscale in linear light
                 float2 p = imgPx - 0.5;
@@ -1104,7 +1453,8 @@ public final class MetalImageView: NSView {
                     accum += rowAccum * wy[j];
                     wSum += rowW * wy[j];
                 }
-                sampled = clamp(accum / max(wSum, 1e-5), 0.0, 1.0);
+                float4 res = accum / max(wSum, 1e-5);
+                sampled = preserveHDR ? float4(max(res.rgb, float3(0.0)), clamp(res.a, 0.0, 1.0)) : clamp(res, 0.0, 1.0);
             } else {
                 // Hardware bilinear upscale
                 float2 uv = imgPx / u.imageSize;
@@ -1124,7 +1474,7 @@ public final class MetalImageView: NSView {
                 float lod = max(0.0, log2(1.0 / neuralEffScale) - 0.25);
                 neuralSample = neuralTex.sample(mipSampler, uv, level(lod));
             } else {
-                neuralSample = sampleLanczos3(neuralTex, imgPx * u.neuralScaleFactor, neuralMaxCoord);
+                neuralSample = sampleLanczos3(neuralTex, imgPx * u.neuralScaleFactor, neuralMaxCoord, false);
             }
 
             if (u.neuralBlend >= 0.999) {
@@ -1134,9 +1484,17 @@ public final class MetalImageView: NSView {
             }
         }
 
-        // Clamp Lanczos/MPS ringing overshoot and composite premultiplied RGBA over dark backdrop
-        sampled = clamp(sampled, 0.0, 1.0);
-        float3 rgb = sampled.rgb + u.backgroundColor.rgb * (1.0 - sampled.a);
+        // Clamp negative ringing overshoot (preserving HDR values > 1.0 when EDR is active)
+        if (preserveHDR) {
+            sampled.rgb = max(sampled.rgb, float3(0.0));
+            sampled.a = clamp(sampled.a, 0.0, 1.0);
+        } else {
+            sampled = clamp(sampled, 0.0, 1.0);
+        }
+        float3 backdrop = useBlurredBG
+            ? sampleAmbientBackground(bgTex, mipSampler, in.position.xy, u)
+            : u.backgroundColor.rgb;
+        float3 rgb = sampled.rgb + backdrop * (1.0 - sampled.a);
         return float4(rgb, 1.0);
     }
     """
